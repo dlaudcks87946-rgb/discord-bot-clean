@@ -3556,16 +3556,22 @@ async def daily_reset_task():
 # ========================================================
 TARGET_ROSTER_THREADS = {
     1498269657176473685: {
-        "title": "📋 오버워치 닉네임",
-        "name": "오버워치"
+        "title": "오버워치 닉네임",
+        "name": "오버워치",
+        "emoji": "🎯",
+        "color": discord.Color.from_rgb(249, 158, 26),
     },
     1498269758934618142: {
-        "title": "📋 배그 닉네임",
-        "name": "배그"
+        "title": "배그 닉네임",
+        "name": "배그",
+        "emoji": "🍳",
+        "color": discord.Color.from_rgb(242, 169, 0),
     },
     1498269846436319273: {
-        "title": "📋 롤 닉네임",
-        "name": "롤"
+        "title": "롤 닉네임",
+        "name": "롤",
+        "emoji": "⚔️",
+        "color": discord.Color.from_rgb(10, 200, 185),
     }
 }
 DEFAULT_TARGET_THREAD_ID = 1498269657176473685
@@ -3587,7 +3593,7 @@ def extract_member_level(display_name: str) -> int:
 
 async def fetch_thread_members_data(bot_instance, guild: discord.Guild, thread_id: int):
     """
-    지정된 스레드에서 메시지를 모두 수집하여, 유저별 최신 메시지 및 닉네임 정보를 정리하여 반환합니다.
+    지정된 스레드에서 메시지를 모두 수집하여, 유저별 작성한 모든 아이디(다중 계정 포함)를 정리해 반환합니다.
     """
     thread = guild.get_thread(thread_id)
     if not thread:
@@ -3599,39 +3605,69 @@ async def fetch_thread_members_data(bot_instance, guild: discord.Guild, thread_i
     if not thread:
         return None, "❌ 스레드 또는 채널을 찾을 수 없습니다. (ID 확인 필요)"
 
-    # 스레드 내 메시지 수집 (패널 메시지 등 봇 메시지 제외)
-    user_records = {} # user_id -> {member, display_name, content, created_at, level}
+    # 스레드 내 메시지 수집 (패널 메시지 등 봇 메시지 및 명령어 제외)
+    user_records = {}   # user_id -> {member_id, display_name, level, contents: [str], created_at}
+    checked_members = {}  # user_id -> discord.Member | None (반복 API 호출 방지 캐시)
     try:
         async for msg in thread.history(limit=1000, oldest_first=True):
             if msg.author.bot:
                 continue
-            
+
+            raw_text = (msg.content or "").strip()
+            if not raw_text or raw_text.startswith(('!', '/', '$', '?')):
+                continue
+
             author = msg.author
-            member = guild.get_member(author.id)
-            if not member:
-                try:
-                    member = await guild.fetch_member(author.id)
-                except Exception:
-                    member = None
+            if author.id in checked_members:
+                member = checked_members[author.id]
+            else:
+                member = guild.get_member(author.id)
+                if not member:
+                    try:
+                        member = await guild.fetch_member(author.id)
+                    except Exception:
+                        member = None
+                checked_members[author.id] = member
 
             # 서버에서 나간 유저는 명단에서 제외
             if not member:
                 continue
 
+            # 한 메시지 안에 줄바꿈으로 여러 아이디를 쓴 경우도 각각 분리
+            parsed_ids = []
+            for line in raw_text.splitlines():
+                cleaned = line.strip().replace("`", "'")
+                if not cleaned:
+                    continue
+                if len(cleaned) > 45:
+                    cleaned = cleaned[:42] + "..."
+                parsed_ids.append(cleaned)
+
+            if not parsed_ids:
+                continue
+
             display_name = member.nick or member.name
             user_level = extract_member_level(display_name)
-                
-            clean_content = msg.content.strip().replace("\n", " ")
-            if len(clean_content) > 40:
-                clean_content = clean_content[:37] + "..."
-                
-            user_records[author.id] = {
-                "member_id": author.id,
-                "display_name": display_name,
-                "level": user_level,
-                "content": clean_content or "(텍스트 없음)",
-                "created_at": msg.created_at
-            }
+
+            if author.id not in user_records:
+                user_records[author.id] = {
+                    "member_id": author.id,
+                    "display_name": display_name,
+                    "level": user_level,
+                    "contents": [],
+                    "created_at": msg.created_at
+                }
+            else:
+                user_records[author.id]["display_name"] = display_name
+                user_records[author.id]["level"] = user_level
+                user_records[author.id]["created_at"] = msg.created_at
+
+            # 중복 아이디 제외하고 작성 순서대로 누적 추가
+            existing = user_records[author.id]["contents"]
+            for gid in parsed_ids:
+                if gid not in existing:
+                    existing.append(gid)
+
     except discord.Forbidden:
         return None, "❌ 해당 스레드를 읽을 권한이 봇에게 없습니다."
     except Exception as e:
@@ -3645,8 +3681,8 @@ async def fetch_thread_members_data(bot_instance, guild: discord.Guild, thread_i
 
 class ThreadSearchModal(discord.ui.Modal, title="닉네임 검색"):
     search_input = discord.ui.TextInput(
-        label="검색할 닉네임",
-        placeholder="예: 철수, 홍길동, 98 등 (일부만 입력해도 검색됩니다)",
+        label="검색할 닉네임 또는 게임 아이디",
+        placeholder="예: 철수, 홍길동, 배틀태그 등 (일부만 입력해도 검색됩니다)",
         required=True,
         max_length=50
     )
@@ -3673,7 +3709,7 @@ class ThreadRosterView(discord.ui.View):
         self.all_records = all_records if all_records is not None else []
         self.search_query = search_query
         self.current_page = 0
-        self.page_size = 15
+        self.page_size = 12
         self.update_button_states()
 
     async def ensure_records(self):
@@ -3689,7 +3725,9 @@ class ThreadRosterView(discord.ui.View):
         q = self.search_query.lower()
         return [
             r for r in self.all_records
-            if q in r["display_name"].lower() or q in r["content"].lower() or q in str(r["member_id"])
+            if q in r["display_name"].lower()
+            or any(q in c.lower() for c in r.get("contents", []))
+            or q in str(r["member_id"])
         ]
 
     def update_button_states(self):
@@ -3703,6 +3741,7 @@ class ThreadRosterView(discord.ui.View):
     def build_embed(self) -> discord.Embed:
         filtered = self.get_filtered_records()
         total_count = len(self.all_records)
+        total_ids = sum(len(r.get("contents", [])) for r in self.all_records)
         matched_count = len(filtered)
         max_page = max(1, (matched_count + self.page_size - 1) // self.page_size)
         
@@ -3712,35 +3751,56 @@ class ThreadRosterView(discord.ui.View):
         start_idx = self.current_page * self.page_size
         page_records = filtered[start_idx:start_idx + self.page_size]
 
-        thread_info = TARGET_ROSTER_THREADS.get(self.thread_id, {"title": "📋 스레드 닉네임"})
-        title = thread_info["title"]
+        thread_info = TARGET_ROSTER_THREADS.get(self.thread_id, {
+            "title": "스레드 닉네임",
+            "emoji": "📋",
+            "color": discord.Color.teal(),
+        })
+        emoji = thread_info.get("emoji", "📋")
+        title = f"{emoji} {thread_info.get('title', '스레드 닉네임')}"
+        embed_color = discord.Color.from_rgb(255, 118, 72) if self.search_query else thread_info.get("color", discord.Color.teal())
 
+        divider = "──────────────────────────────"
         if self.search_query:
-            description = (
-                f"🔍 **검색어:** `{self.search_query}` (일치: **{matched_count}**명 / 전체: **{total_count}**명)\n"
-                f"📄 **페이지:** `{self.current_page + 1} / {max_page}`\n\n"
+            header = (
+                f"🔍 **검색어:** `{self.search_query}`  ·  일치 **{matched_count}명** / 전체 **{total_count}명**\n"
+                f"📄 **페이지:** `{self.current_page + 1} / {max_page}`\n"
+                f"{divider}\n"
             )
         else:
-            description = (
-                f"👥 **총 인원수:** **{total_count}**명\n"
-                f"📄 **페이지:** `{self.current_page + 1} / {max_page}`\n\n"
+            header = (
+                f"👥 **인원** `{total_count}명`  ·  🪪 **아이디** `{total_ids}개`  ·  📄 `{self.current_page + 1} / {max_page}`\n"
+                f"{divider}\n"
             )
 
         if not page_records:
             if self.search_query:
-                description += "⚠️ 검색된 닉네임이 없습니다.\n아래 **[전체보기]** 버튼을 눌러 초기화해 보세요."
+                body = "⚠️ 검색된 닉네임이나 아이디가 없습니다.\n아래 **[전체보기]** 버튼을 눌러 초기화해 보세요."
             else:
-                description += "스레드에 작성된 메시지가 없습니다."
+                body = "스레드에 작성된 닉네임이 없습니다."
         else:
-            lines = []
+            blocks = []
             for i, r in enumerate(page_records, start=start_idx + 1):
-                lines.append(f"`{i:2d}.` **{r['display_name']}** : {r['content']}")
-            description += "\n".join(lines)
+                contents = r.get("contents", [])
+                if len(contents) <= 1:
+                    single_id = contents[0] if contents else "(텍스트 없음)"
+                    blocks.append(f"`{i:02d}.` **{r['display_name']}** ▸ `{single_id}`")
+                else:
+                    sub_lines = [f"`{i:02d}.` **{r['display_name']}** `({len(contents)}개)`"]
+                    for idx, cid in enumerate(contents):
+                        branch = "└" if idx == len(contents) - 1 else "├"
+                        sub_lines.append(f"　{branch} `{cid}`")
+                    blocks.append("\n".join(sub_lines))
+            body = "\n".join(blocks)
+
+        description = header + body
+        if len(description) > 4000:
+            description = description[:3970] + "\n… (일부 항목이 생략되었습니다)"
 
         embed = discord.Embed(
             title=title,
             description=description,
-            color=discord.Color.teal() if not self.search_query else discord.Color.orange()
+            color=embed_color
         )
         embed.set_footer(text="아직 테스트 단계입니다!")
         return embed
@@ -5224,6 +5284,23 @@ async def on_message(message):
                 await refresh_intro_panel(message.channel, force_recreate=True)
 
     await bot.process_commands(message)
+
+# 닉네임 스레드 메시지 수정/삭제 시 명단 실시간 동기화
+@bot.event
+async def on_message_edit(before, after):
+    if after.author.bot:
+        return
+    if before.content == after.content:
+        return
+    if after.channel.id in TARGET_ROSTER_THREADS and isinstance(after.channel, discord.Thread):
+        await refresh_thread_roster_panel(after.channel, force_recreate=False)
+
+@bot.event
+async def on_message_delete(message):
+    if message.author.bot:
+        return
+    if message.channel.id in TARGET_ROSTER_THREADS and isinstance(message.channel, discord.Thread):
+        await refresh_thread_roster_panel(message.channel, force_recreate=False)
 
 # 유저 퇴장 감지 이벤트
 @bot.event
