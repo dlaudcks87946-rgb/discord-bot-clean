@@ -23,6 +23,7 @@ import datetime
 import calendar
 import random
 import re
+import difflib
 
 # Railway 프로젝트에서 데이터베이스 영구 보존을 위해 PostgreSQL 서비스를 추가한 후,
 # 봇 서비스의 Variables 탭에서 DATABASE_URL 변수를 추가하고 값으로 ${{Postgres.DATABASE_URL}} 을 연결해 주어야 이 환경변수를 인식합니다.
@@ -3591,6 +3592,45 @@ def extract_member_level(display_name: str) -> int:
             return 9999
     return 9999
 
+def _normalize_game_name(raw_id: str) -> str:
+    """#태그를 제외한 순수 게임 닉네임 부분을 공백/구분자 제거 후 소문자로 정규화합니다."""
+    base = raw_id.split("#", 1)[0]
+    return re.sub(r'[\s_\-\.]+', '', base).lower()
+
+def is_similar_game_id(old_id: str, new_id: str) -> bool:
+    """
+    같은 유저가 작성한 두 게임 아이디가 오타 수정이나 중복 입력인지 판별합니다.
+    (비슷하면 True -> 이전 오타를 지우고 최신 입력으로 교체)
+    """
+    old_compact = re.sub(r'\s+', '', old_id).lower()
+    new_compact = re.sub(r'\s+', '', new_id).lower()
+    if old_compact == new_compact:
+        return True
+
+    name_a = _normalize_game_name(old_id)
+    name_b = _normalize_game_name(new_id)
+
+    if not name_a or not name_b:
+        return old_compact == new_compact
+
+    # 1. # 앞의 순수 닉네임이 동일 (예: 태그 누락 보완 '홍길동'->'홍길동#KR1', 태그 오타 수정 '홍길동#1234'->'홍길동#1235')
+    if name_a == name_b:
+        return True
+
+    # 2. 한쪽이 다른 쪽에 포함되고 길이 차이가 2글자 이하인 오타/글자 누락
+    min_len = min(len(name_a), len(name_b))
+    max_len = max(len(name_a), len(name_b))
+    if min_len >= 2 and (name_a in name_b or name_b in name_a) and (max_len - min_len) <= 2:
+        return True
+
+    # 3. 3글자 이상 닉네임의 문자열 유사도가 65% 이상 (예: 한두 글자 오타 수정)
+    if min_len >= 3:
+        ratio = difflib.SequenceMatcher(None, name_a, name_b).ratio()
+        if ratio >= 0.65:
+            return True
+
+    return False
+
 async def fetch_thread_members_data(bot_instance, guild: discord.Guild, thread_id: int):
     """
     지정된 스레드에서 메시지를 모두 수집하여, 유저별 작성한 모든 아이디(다중 계정 포함)를 정리해 반환합니다.
@@ -3662,10 +3702,21 @@ async def fetch_thread_members_data(bot_instance, guild: discord.Guild, thread_i
                 user_records[author.id]["level"] = user_level
                 user_records[author.id]["created_at"] = msg.created_at
 
-            # 중복 아이디 제외하고 작성 순서대로 누적 추가
+            # 중복 및 유사 오타 아이디는 이전 것을 지우고 최신 입력으로 교체
             existing = user_records[author.id]["contents"]
             for gid in parsed_ids:
-                if gid not in existing:
+                matched_idx = None
+                for idx, old_gid in enumerate(existing):
+                    if is_similar_game_id(old_gid, gid):
+                        matched_idx = idx
+                        break
+                if matched_idx is not None:
+                    old_gid = existing[matched_idx]
+                    # 기존에는 #태그가 있었는데 새 입력엔 #태그가 없고 닉네임이 동일하면 태그 포함 버전 유지
+                    if "#" in old_gid and "#" not in gid and _normalize_game_name(old_gid) == _normalize_game_name(gid):
+                        continue
+                    existing[matched_idx] = gid
+                else:
                     existing.append(gid)
 
     except discord.Forbidden:
