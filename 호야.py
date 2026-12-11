@@ -3115,6 +3115,44 @@ def format_clean_nickname(current_nick: str, target_status: str = "auto") -> str
     return final_nick[:32]
 
 
+SPECTATE_ROLE_ID = 1577296737322803345
+
+async def sync_spectate_role(member: discord.Member, current_nick: str = None, prev_nick: str = None, force_remove: bool = False):
+    """
+    닉네임 앞에 [관전]이 들어가 있으면 관전 역할(1577296737322803345)을 부여하고,
+    [관전]이 해제되면 관전 역할을 제거합니다.
+    """
+    if not isinstance(member, discord.Member) or member.bot or not member.guild:
+        return None
+
+    role = member.guild.get_role(SPECTATE_ROLE_ID)
+    if not role:
+        return None
+
+    nick_str = (current_nick if current_nick is not None else (member.nick or member.name or "")).strip()
+    prev_str = (prev_nick or "").strip()
+
+    has_spectate_prefix = nick_str.startswith("[관전]")
+    had_spectate_prefix = prev_str.startswith("[관전]")
+
+    try:
+        if has_spectate_prefix:
+            if role not in member.roles:
+                await member.add_roles(role, reason="[관전] 닉네임 감지 - 관전 역할 자동 부여")
+                print(f"✅ [관전 역할 부여] {member.guild.name} / {member.name} ({nick_str}) -> {role.name}")
+                return "added"
+        elif had_spectate_prefix or force_remove:
+            if role in member.roles:
+                await member.remove_roles(role, reason="[관전] 닉네임 해제 - 관전 역할 자동 제거")
+                print(f"🗑️ [관전 역할 제거] {member.guild.name} / {member.name} ({nick_str}) -> {role.name}")
+                return "removed"
+    except discord.Forbidden:
+        print(f"❌ [관전 역할 권한 부족] {member.name}에게 '{role.name}' 역할을 변경할 수 없습니다.")
+    except Exception as e:
+        print(f"❌ [관전 역할 동기화 오류] {member.name}: {e}")
+    return None
+
+
 class StatusNicknameView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -3133,7 +3171,9 @@ class StatusNicknameView(discord.ui.View):
 
             try:
                 await member.edit(nick=new_nick)
-                await interaction.followup.send(f"✅ 닉네임이 **{new_nick}**(으)로 변경되었습니다.", ephemeral=True)
+                role_action = await sync_spectate_role(member, new_nick)
+                extra = " (관전 역할 부여 완료)" if role_action == "added" else ""
+                await interaction.followup.send(f"✅ 닉네임이 **{new_nick}**(으)로 변경되었습니다.{extra}", ephemeral=True)
             except discord.Forbidden:
                 await interaction.followup.send(
                     "❌ 닉네임을 변경할 권한이 없습니다.\n"
@@ -3163,6 +3203,7 @@ class StatusNicknameView(discord.ui.View):
 
             try:
                 await member.edit(nick=new_nick)
+                await sync_spectate_role(member, new_nick, force_remove=True)
                 await interaction.followup.send(f"✅ 닉네임이 **{new_nick}**(으)로 변경되었습니다.", ephemeral=True)
             except discord.Forbidden:
                 await interaction.followup.send(
@@ -3198,6 +3239,7 @@ class StatusNicknameView(discord.ui.View):
 
             try:
                 await member.edit(nick=new_nick)
+                await sync_spectate_role(member, new_nick or member.name, force_remove=True)
                 if new_nick:
                     await interaction.followup.send(f"✅ 닉네임이 원래대로 (**{new_nick}**) 변경되었습니다.", ephemeral=True)
                 else:
@@ -4135,6 +4177,23 @@ async def on_ready():
 #         lotto_check_loop.start()
 #         print("⏰ 주간 로또 당첨 결과 자동 정산 루프 시작 완료")
 # 
+    # 4-2. 이미 [관전]이 닉네임 앞에 붙어있는 멤버들에게 관전 역할 일괄 부여
+    spectate_synced = 0
+    for guild in bot.guilds:
+        role = guild.get_role(SPECTATE_ROLE_ID)
+        if not role:
+            continue
+        for member in guild.members:
+            if member.bot:
+                continue
+            cur_name = (member.nick or member.name or "").strip()
+            if cur_name.startswith("[관전]") and role not in member.roles:
+                res = await sync_spectate_role(member, cur_name)
+                if res == "added":
+                    spectate_synced += 1
+    if spectate_synced > 0:
+        print(f"🏷️ 기존 [관전] 닉네임 유저 {spectate_synced}명에게 관전 역할 일괄 부여 완료")
+
     print("🚀 모든 백그라운드 태스크 및 영구 뷰 등록 완료! (명령어 동기화는 '!동기화'로 수동 실행 가능)")
 
 
@@ -5562,39 +5621,46 @@ async def on_member_join(member):
         print(f"❌ 입장 확인 중 오류 발생: {e}")
 
 
-# 닉네임 실시간 자동 정리 이벤트 (레벨 중복 제거 및 관전/대기 태그 정돈)
+# 닉네임 실시간 자동 정리 이벤트 (레벨 중복 제거 및 관전/대기 태그 정돈 + 관전 역할 자동 연동)
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
     # 봇 자신의 변경이나 다른 봇은 무시
     if after.bot:
         return
 
-    # 닉네임 변경이 없거나 닉네임이 없으면 무시
-    if before.nick == after.nick or not after.nick:
+    # 닉네임 변경이 없으면 무시
+    if before.nick == after.nick:
         return
 
-    # 레벨 태그 패턴 ([Lv3], [LV2], [Lv.3], [레벨 3] 등)
-    level_pattern = r'\[(?:[Ll][Vv]|레벨)\.?\s*(\d+)\]'
-    level_matches = re.findall(level_pattern, after.nick)
+    final_nick = after.nick or after.name
 
-    # 1) 레벨 태그가 2개 이상이거나
-    # 2) [관전] 또는 [대기]가 들어있는데 맨 앞에 오지 않은 경우 자동 정리 대상
-    needs_cleanup = False
-    if len(level_matches) > 1:
-        needs_cleanup = True
-    elif ("[관전]" in after.nick and not after.nick.startswith("[관전]")) or ("[대기]" in after.nick and not after.nick.startswith("[대기]")):
-        needs_cleanup = True
+    if after.nick:
+        # 레벨 태그 패턴 ([Lv3], [LV2], [Lv.3], [레벨 3] 등)
+        level_pattern = r'\[(?:[Ll][Vv]|레벨)\.?\s*(\d+)\]'
+        level_matches = re.findall(level_pattern, after.nick)
 
-    if needs_cleanup:
-        cleaned_nick = format_clean_nickname(after.nick, target_status="auto")
-        if cleaned_nick and cleaned_nick != after.nick:
-            try:
-                await after.edit(nick=cleaned_nick)
-                print(f"🧹 [실시간 닉네임 정리] {after.guild.name} / {after.name}: '{after.nick}' -> '{cleaned_nick}'")
-            except discord.Forbidden:
-                pass
-            except Exception as e:
-                print(f"❌ 닉네임 자동 정리 오류 ({after.name}): {e}")
+        # 1) 레벨 태그가 2개 이상이거나
+        # 2) [관전] 또는 [대기]가 들어있는데 맨 앞에 오지 않은 경우 자동 정리 대상
+        needs_cleanup = False
+        if len(level_matches) > 1:
+            needs_cleanup = True
+        elif ("[관전]" in after.nick and not after.nick.startswith("[관전]")) or ("[대기]" in after.nick and not after.nick.startswith("[대기]")):
+            needs_cleanup = True
+
+        if needs_cleanup:
+            cleaned_nick = format_clean_nickname(after.nick, target_status="auto")
+            if cleaned_nick and cleaned_nick != after.nick:
+                try:
+                    await after.edit(nick=cleaned_nick)
+                    final_nick = cleaned_nick
+                    print(f"🧹 [실시간 닉네임 정리] {after.guild.name} / {after.name}: '{after.nick}' -> '{cleaned_nick}'")
+                except discord.Forbidden:
+                    pass
+                except Exception as e:
+                    print(f"❌ 닉네임 자동 정리 오류 ({after.name}): {e}")
+
+    # 닉네임 앞 [관전] 여부에 따라 관전 역할(1577296737322803345) 자동 부여/제거
+    await sync_spectate_role(after, final_nick, prev_nick=before.nick or before.name)
 
 
 # ==========================================
