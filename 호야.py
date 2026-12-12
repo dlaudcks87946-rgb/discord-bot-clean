@@ -118,6 +118,30 @@ def init_db():
     """)
 
     cursor.execute(f"""
+    CREATE TABLE IF NOT EXISTS dormant_panel (
+        channel_id {user_id_type} PRIMARY KEY,
+        message_id {user_id_type}
+    )
+    """)
+
+    cursor.execute(f"""
+    CREATE TABLE IF NOT EXISTS dormant_grace (
+        user_id {user_id_type} PRIMARY KEY,
+        restored_date TEXT
+    )
+    """)
+
+    cursor.execute(f"""
+    CREATE TABLE IF NOT EXISTS dormant_restore_requests (
+        message_id {user_id_type} PRIMARY KEY,
+        user_id {user_id_type},
+        reason TEXT,
+        status TEXT DEFAULT 'pending',
+        created_at TEXT
+    )
+    """)
+
+    cursor.execute(f"""
     CREATE TABLE IF NOT EXISTS users (
         user_id {user_id_type} PRIMARY KEY,
         xp INTEGER DEFAULT 0,
@@ -1027,7 +1051,8 @@ def get_inactive_members(guild: discord.Guild, days_threshold: int = 14):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT user_id, MAX(use_date) FROM voice_usage GROUP BY user_id")
+        # 5분(300초) 이하로 잠깐 들어갔다 나가는 꼼수는 활동일로 인정하지 않음
+        cursor.execute("SELECT user_id, MAX(use_date) FROM voice_usage WHERE seconds > 300 GROUP BY user_id")
         rows = cursor.fetchall()
         cursor.close()
         conn.close()
@@ -1091,6 +1116,698 @@ def get_inactive_members(guild: discord.Guild, days_threshold: int = 14):
     except Exception as e:
         print(f"❌ 미접속자 집계 오류: {e}")
         return []
+
+
+# ==========================================
+# [30일 누적 음성 1시간 이하 휴면 전환 및 관리자 승인 복구 시스템]
+# ==========================================
+MEMBER_ROLE_ID = 1566108369499062503         # 일반 멤버 역할
+DORMANT_BASE_ROLE_ID = 1369712767631626313   # 휴면 시 교체 부여할 기본 역할
+DORMANT_EXTRA_ROLE_ID = 1581294009626660946  # 휴면 시 추가로 부여할 휴면 전용 역할 (휴면 식별 및 채널 접근용)
+DORMANT_APPLY_CHANNEL_ID = 1581327961573818468   # 1번 채널: 휴면 유저 전용 해제 신청 채널
+DORMANT_REVIEW_CHANNEL_ID = 1518304536136253674  # 2번 채널: 관리자 승인/거절 알림 채널
+DORMANT_NICK_PREFIX = "[휴먼]"                # 휴면 시 닉네임 앞 접두사
+DORMANT_DAYS_THRESHOLD = 30                  # 기준 기간: 최근 30일 (복구 승인 후 유예 기간도 30일)
+DORMANT_MIN_SECONDS = 3600                   # 기준 시간: 누적 1시간(3600초) 초과 시 활동 인정 (이하면 휴면)
+dormant_sync_lock = asyncio.Lock()
+
+async def apply_dormant_nickname(member: discord.Member):
+    """유저 닉네임 앞에 [휴먼] 접두사를 붙입니다."""
+    try:
+        cur = (member.nick or member.name or "").strip()
+        cleaned = re.sub(r'^(?:\[(?:휴먼|관전|대기)\]\s*)+', '', cur).strip()
+        new_nick = f"{DORMANT_NICK_PREFIX} {cleaned}"[:32] if cleaned else DORMANT_NICK_PREFIX
+        if member.nick != new_nick:
+            await member.edit(nick=new_nick, reason="30일 미활동(음성 누적 1시간 이하) - [휴먼] 닉네임 적용")
+    except discord.Forbidden:
+        print(f"❌ [휴먼 닉네임 권한 부족] {member.name}의 닉네임을 변경할 수 없습니다.")
+    except Exception as e:
+        print(f"❌ [휴먼 닉네임 변경 오류] {member.name}: {e}")
+
+async def remove_dormant_nickname(member: discord.Member):
+    """유저 닉네임에서 [휴먼] 접두사를 제거합니다."""
+    try:
+        if member.nick and DORMANT_NICK_PREFIX in member.nick:
+            cleaned = re.sub(r'\[휴먼\]\s*', '', member.nick).strip()
+            cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+            new_nick = None if (not cleaned or cleaned == member.name) else cleaned[:32]
+            await member.edit(nick=new_nick, reason="관리자 승인 복구 - [휴먼] 닉네임 해제")
+    except discord.Forbidden:
+        print(f"❌ [휴먼 닉네임 해제 권한 부족] {member.name}의 닉네임을 변경할 수 없습니다.")
+    except Exception as e:
+        print(f"❌ [휴먼 닉네임 해제 오류] {member.name}: {e}")
+
+def set_dormant_grace_date(user_id: int, date_str: str = None):
+    """관리자 승인으로 휴면 해제된 유저에게 30일간 유예 기간 기준일을 기록합니다."""
+    if not date_str:
+        date_str = get_kst_now().strftime("%Y-%m-%d")
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        p = "%s" if DATABASE_URL else "?"
+        query = f"""
+        INSERT INTO dormant_grace (user_id, restored_date)
+        VALUES ({p}, {p})
+        ON CONFLICT (user_id)
+        DO UPDATE SET restored_date = EXCLUDED.restored_date
+        """
+        cursor.execute(query, (user_id, date_str))
+        conn.commit()
+        cursor.close()
+        conn.close()
+    except Exception as e:
+        print(f"❌ 휴면 유예 기간 저장 오류 ({user_id}): {e}")
+
+def get_dormant_grace_map() -> dict:
+    """유저별 마지막 휴면 해제 승인일(YYYY-MM-DD)을 반환합니다."""
+    grace_map = {}
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id, restored_date FROM dormant_grace")
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
+        for uid, d_str in rows:
+            if uid is not None and d_str:
+                grace_map[int(uid)] = d_str
+    except Exception as e:
+        print(f"❌ 휴면 유예 목록 조회 오류: {e}")
+    return grace_map
+
+def get_recent_voice_seconds_map(days: int = DORMANT_DAYS_THRESHOLD) -> dict:
+    """
+    최근 N일간의 유저별 누적 음성 채널 이용 시간(초)을 반환합니다.
+    현재 음성 채널에 접속 중인 유저의 실시간 진행 시간도 합산합니다.
+    """
+    cutoff_date_str = (get_kst_now().date() - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+    totals = {}
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        p = "%s" if DATABASE_URL else "?"
+        cursor.execute(
+            f"SELECT user_id, COALESCE(SUM(seconds), 0) FROM voice_usage WHERE use_date >= {p} GROUP BY user_id",
+            (cutoff_date_str,)
+        )
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
+        for uid, secs in rows:
+            if uid is not None:
+                totals[int(uid)] = int(secs or 0)
+    except Exception as e:
+        print(f"❌ 최근 {days}일 음성 시간 조회 오류: {e}")
+
+    now_ts = time.time()
+    for uid, join_ts in list(active_sessions.items()):
+        live_sec = int(now_ts - join_ts)
+        if live_sec > 0:
+            totals[int(uid)] = totals.get(int(uid), 0) + live_sec
+
+    return totals
+
+def get_user_recent_voice_seconds(user_id: int, days: int = DORMANT_DAYS_THRESHOLD) -> int:
+    """특정 유저의 최근 N일간 누적 음성 이용 시간(초, 현재 접속 시간 포함)을 반환합니다."""
+    cutoff_date_str = (get_kst_now().date() - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+    total_sec = 0
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        p = "%s" if DATABASE_URL else "?"
+        cursor.execute(
+            f"SELECT COALESCE(SUM(seconds), 0) FROM voice_usage WHERE user_id = {p} AND use_date >= {p}",
+            (user_id, cutoff_date_str)
+        )
+        row = cursor.fetchone()
+        cursor.close()
+        conn.close()
+        if row and row[0]:
+            total_sec = int(row[0])
+    except Exception as e:
+        print(f"❌ 유저({user_id}) 최근 {days}일 음성 시간 조회 오류: {e}")
+
+    join_ts = active_sessions.get(user_id)
+    if join_ts:
+        live_sec = int(time.time() - join_ts)
+        if live_sec > 0:
+            total_sec += live_sec
+
+    return total_sec
+
+async def restore_dormant_member_by_admin(member: discord.Member, admin_name: str = "관리자") -> tuple:
+    """
+    관리자 승인을 통해 휴면 유저를 일반 유저로 복구합니다.
+    - 역할 1369712767631626313, 1581294009626660946 제거
+    - 일반 멤버 역할 1566108369499062503 부여
+    - 닉네임 앞 [휴먼] 제거
+    - 승인일로부터 30일 유예 기간 부여 (즉시 재휴면 방지)
+    """
+    if not isinstance(member, discord.Member) or not member.guild:
+        return False, "서버 멤버 정보를 찾을 수 없습니다."
+
+    guild = member.guild
+    member_role = guild.get_role(MEMBER_ROLE_ID)
+    dormant_base_role = guild.get_role(DORMANT_BASE_ROLE_ID)
+    dormant_extra_role = guild.get_role(DORMANT_EXTRA_ROLE_ID)
+
+    if not member_role:
+        return False, f"일반 멤버 역할({MEMBER_ROLE_ID})을 찾을 수 없습니다."
+
+    try:
+        roles_to_remove = []
+        if dormant_extra_role and dormant_extra_role in member.roles:
+            roles_to_remove.append(dormant_extra_role)
+        if dormant_base_role and dormant_base_role in member.roles:
+            roles_to_remove.append(dormant_base_role)
+        if roles_to_remove:
+            await member.remove_roles(*roles_to_remove, reason=f"관리자({admin_name}) 휴면 해제 승인")
+
+        if member_role not in member.roles:
+            await member.add_roles(member_role, reason=f"관리자({admin_name}) 휴면 해제 승인 - 일반 멤버 복구")
+
+        await remove_dormant_nickname(member)
+        set_dormant_grace_date(member.id)
+        print(f"🌟 [관리자 휴면 해제 완료] {guild.name} / {member.display_name} (승인자: {admin_name})")
+        return True, None
+    except discord.Forbidden:
+        return False, "봇의 권한 부족 또는 역할 서열 문제로 역할을 변경할 수 없습니다."
+    except Exception as e:
+        return False, f"역할 변경 중 오류 발생: {e}"
+
+async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = False) -> dict:
+    """
+    서버 전체 멤버를 점검하여:
+    - 가입 30일 이상 + 관리자 제외 + 승인 유예 30일 경과 + 멤버 역할(1566108369499062503) 보유 + 최근 30일 음성 누적 1시간 이하
+      -> 멤버 역할 제거, 역할(1369712767631626313) & 추가 역할(1581294009626660946) 부여, 닉네임 앞 [휴먼] 적용
+    ※ 휴면 해제는 자동이 아닌 관리자 승인 신청으로만 진행됩니다.
+    """
+    result = {
+        "to_dormant": [],
+        "current_dormant": [],
+        "errors": 0,
+    }
+    if not guild:
+        return result
+
+    member_role = guild.get_role(MEMBER_ROLE_ID)
+    dormant_base_role = guild.get_role(DORMANT_BASE_ROLE_ID)
+    dormant_extra_role = guild.get_role(DORMANT_EXTRA_ROLE_ID)
+    if not member_role or not dormant_base_role or not dormant_extra_role:
+        print(
+            f"⚠️ [휴면 점검 스킵] {guild.name}: "
+            f"역할 확인 필요 (멤버:{MEMBER_ROLE_ID}, 휴면기본:{DORMANT_BASE_ROLE_ID}, 휴면추가:{DORMANT_EXTRA_ROLE_ID})"
+        )
+        return result
+
+    recent_map = get_recent_voice_seconds_map(DORMANT_DAYS_THRESHOLD)
+    grace_map = get_dormant_grace_map()
+    today_date = get_kst_now().date()
+    kst_tz = datetime.timezone(datetime.timedelta(hours=9))
+
+    for member in guild.members:
+        if member.bot:
+            continue
+
+        recent_sec = recent_map.get(member.id, 0)
+        has_member_role = member_role in member.roles
+        has_dormant_extra = dormant_extra_role in member.roles
+
+        if has_dormant_extra:
+            result["current_dormant"].append((member, recent_sec))
+            continue
+
+        # 관리자 권한 보유자는 휴면 전환에서 제외
+        if member.guild_permissions.administrator:
+            continue
+
+        # 일반 멤버 역할을 가진 유저만 휴면 전환 대상 (자기소개 미완료 신규 유저 제외)
+        if not has_member_role:
+            continue
+
+        # 서버 가입 후 30일 이상 경과한 유저만 휴면 전환 대상
+        if member.joined_at:
+            join_date = member.joined_at.astimezone(kst_tz).date()
+            if (today_date - join_date).days < DORMANT_DAYS_THRESHOLD:
+                continue
+        else:
+            continue
+
+        # 관리자가 휴면 해제를 승인한 지 30일이 지나지 않았으면 유예 기간으로 보호
+        grace_str = grace_map.get(member.id)
+        if grace_str:
+            try:
+                grace_date = datetime.datetime.strptime(grace_str, "%Y-%m-%d").date()
+                if (today_date - grace_date).days < DORMANT_DAYS_THRESHOLD:
+                    continue
+            except Exception:
+                pass
+
+        # 최근 30일 누적 음성 시간이 1시간(3600초) 이하이면 휴면 전환
+        if recent_sec <= DORMANT_MIN_SECONDS:
+            result["to_dormant"].append((member, recent_sec))
+            if not dry_run:
+                try:
+                    await member.remove_roles(member_role, reason=f"최근 {DORMANT_DAYS_THRESHOLD}일 음성 누적 1시간 이하 - 휴면 전환")
+                    roles_to_add = []
+                    if dormant_base_role not in member.roles:
+                        roles_to_add.append(dormant_base_role)
+                    if dormant_extra_role not in member.roles:
+                        roles_to_add.append(dormant_extra_role)
+                    if roles_to_add:
+                        await member.add_roles(*roles_to_add, reason=f"최근 {DORMANT_DAYS_THRESHOLD}일 음성 누적 1시간 이하 - 휴면 역할 부여")
+                    await apply_dormant_nickname(member)
+                    print(f"💤 [휴면 전환 완료] {guild.name} / {member.display_name} (최근 30일 누적: {recent_sec // 60}분)")
+                    await asyncio.sleep(0.5)
+                except discord.Forbidden:
+                    result["errors"] += 1
+                except Exception as e:
+                    result["errors"] += 1
+                    print(f"❌ [휴면 전환 오류] {member.name}: {e}")
+
+    return result
+
+async def configure_dormant_apply_channel_permissions(channel: discord.TextChannel):
+    """
+    1번 채널(1581327961573818468)을 휴면 유저(1581294009626660946)와 관리자만 볼 수 있도록 권한을 자동 설정합니다.
+    """
+    if not channel or not channel.guild:
+        return
+    guild = channel.guild
+    dormant_extra_role = guild.get_role(DORMANT_EXTRA_ROLE_ID)
+    member_role = guild.get_role(MEMBER_ROLE_ID)
+    dormant_base_role = guild.get_role(DORMANT_BASE_ROLE_ID)
+
+    try:
+        # @everyone 보기 및 채팅 차단
+        await channel.set_permissions(
+            guild.default_role,
+            view_channel=False,
+            send_messages=False,
+            reason="휴면 해제 신청 채널: 휴면 유저 전용 열람 설정"
+        )
+        # 일반 멤버 역할 차단
+        if member_role:
+            await channel.set_permissions(
+                member_role,
+                view_channel=False,
+                send_messages=False,
+                reason="휴면 해제 신청 채널: 일반 유저 비공개"
+            )
+        # 신규 유저(자기소개 전 역할) 차단 (휴면 유저는 DORMANT_EXTRA_ROLE_ID로 허용됨)
+        if dormant_base_role:
+            await channel.set_permissions(
+                dormant_base_role,
+                view_channel=False,
+                send_messages=False,
+                reason="휴면 해제 신청 채널: 신규 미인증 유저 비공개"
+            )
+        # 휴면 전용 역할만 채널 열람 허용 (채팅은 막고 버튼만 클릭 가능)
+        if dormant_extra_role:
+            await channel.set_permissions(
+                dormant_extra_role,
+                view_channel=True,
+                read_message_history=True,
+                send_messages=False,
+                reason="휴면 해제 신청 채널: 휴면 유저 열람 허용"
+            )
+        # 봇 권한 보장
+        if guild.me:
+            await channel.set_permissions(
+                guild.me,
+                view_channel=True,
+                send_messages=True,
+                embed_links=True,
+                read_message_history=True,
+                manage_messages=True,
+                reason="휴면 해제 신청 채널: 봇 패널 관리 권한"
+            )
+        print(f"🔒 휴면 해제 신청 채널({channel.name}) 권한 설정 완료 (휴면 유저 전용)")
+    except discord.Forbidden:
+        print(f"❌ [권한 부족] 휴면 해제 신청 채널({channel.id})의 채널 권한을 수정할 수 없습니다. ('채널 관리' 권한 필요)")
+    except Exception as e:
+        print(f"❌ 휴면 해제 신청 채널 권한 설정 오류: {e}")
+
+
+class DormantRestoreModal(discord.ui.Modal, title="휴면 해제 신청"):
+    reason_input = discord.ui.TextInput(
+        label="복귀 사유 / 한마디",
+        style=discord.TextStyle.paragraph,
+        placeholder="예: 시험이 끝나서 다시 자주 활동하려고 합니다!",
+        required=True,
+        max_length=500
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        member = interaction.user
+        guild = interaction.guild
+        if not isinstance(member, discord.Member) or not guild:
+            await interaction.followup.send("❌ 서버 내에서만 신청할 수 있습니다.", ephemeral=True)
+            return
+
+        dormant_extra_role = guild.get_role(DORMANT_EXTRA_ROLE_ID)
+        if not dormant_extra_role or dormant_extra_role not in member.roles:
+            await interaction.followup.send("ℹ️ 현재 휴면 상태가 아닙니다.", ephemeral=True)
+            return
+
+        # 이미 승인 대기 중인 신청이 있는지 확인
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            p = "%s" if DATABASE_URL else "?"
+            cursor.execute(
+                f"SELECT message_id FROM dormant_restore_requests WHERE user_id = {p} AND status = 'pending'",
+                (member.id,)
+            )
+            pending_row = cursor.fetchone()
+            cursor.close()
+            conn.close()
+            if pending_row:
+                await interaction.followup.send("⏳ 이미 접수된 휴면 해제 신청이 관리자 확인 대기 중입니다. 조금만 기다려 주세요!", ephemeral=True)
+                return
+        except Exception as e:
+            print(f"❌ 중복 신청 조회 오류: {e}")
+
+        review_channel = guild.get_channel(DORMANT_REVIEW_CHANNEL_ID)
+        if not review_channel:
+            try:
+                review_channel = await guild.fetch_channel(DORMANT_REVIEW_CHANNEL_ID)
+            except Exception:
+                review_channel = None
+
+        if not review_channel or not isinstance(review_channel, discord.TextChannel):
+            await interaction.followup.send("❌ 관리자 알림 채널을 찾을 수 없습니다. 관리자에게 직접 문의해 주세요.", ephemeral=True)
+            return
+
+        reason_text = self.reason_input.value.strip()
+        recent_sec = get_user_recent_voice_seconds(member.id, DORMANT_DAYS_THRESHOLD)
+        now_str = get_kst_now().strftime("%Y-%m-%d %H:%M")
+
+        embed = discord.Embed(
+            title="🔓 휴면 해제 신청 접수",
+            description=(
+                f"휴면 상태 유저가 일반 멤버 복귀를 신청했습니다.\n"
+                f"아래 **[✅ 승인]** 또는 **[❌ 거절]** 버튼을 눌러 처리해 주세요."
+            ),
+            color=discord.Color.gold()
+        )
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.add_field(name="👤 신청자", value=f"{member.mention} (`{member.display_name}`)", inline=True)
+        embed.add_field(name="🎙️ 최근 30일 음성", value=f"`{recent_sec // 60}분`", inline=True)
+        embed.add_field(name="🕒 신청 시각", value=f"`{now_str}`", inline=True)
+        embed.add_field(name="📝 복귀 사유 / 한마디", value=reason_text, inline=False)
+        embed.set_footer(text=f"유저 ID: {member.id} • 승인 시 일반 역할 복구 및 30일 유예 적용")
+
+        try:
+            review_msg = await review_channel.send(embed=embed, view=DormantReviewView())
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            p = "%s" if DATABASE_URL else "?"
+            query = f"""
+            INSERT INTO dormant_restore_requests (message_id, user_id, reason, status, created_at)
+            VALUES ({p}, {p}, {p}, 'pending', {p})
+            ON CONFLICT (message_id)
+            DO UPDATE SET user_id = EXCLUDED.user_id, reason = EXCLUDED.reason, status = 'pending', created_at = EXCLUDED.created_at
+            """
+            cursor.execute(query, (review_msg.id, member.id, reason_text, now_str))
+            conn.commit()
+            cursor.close()
+            conn.close()
+
+            await interaction.followup.send(
+                "✅ **휴면 해제 신청이 정상적으로 접수되었습니다!**\n"
+                "관리자가 확인 후 승인하면 일반 유저 역할로 복구되고 `[휴먼]` 닉네임이 해제됩니다.",
+                ephemeral=True
+            )
+        except Exception as e:
+            print(f"❌ 휴면 해제 신청 전송/저장 오류: {e}")
+            await interaction.followup.send(f"❌ 신청 처리 중 오류가 발생했습니다: {e}", ephemeral=True)
+
+
+class DormantRejectModal(discord.ui.Modal, title="휴면 해제 거절 사유 (선택)"):
+    reject_reason = discord.ui.TextInput(
+        label="거절 사유 (입력하지 않아도 됩니다)",
+        style=discord.TextStyle.paragraph,
+        placeholder="유저에게 전달할 거절 사유가 있다면 입력해 주세요. (비워두면 기본 안내 전송)",
+        required=False,
+        max_length=300
+    )
+
+    def __init__(self, review_message: discord.Message, target_user_id: int):
+        super().__init__()
+        self.review_message = review_message
+        self.target_user_id = target_user_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        admin = interaction.user
+        guild = interaction.guild
+        reason_str = (self.reject_reason.value or "").strip() or "관리자 판단에 의해 거절되었습니다."
+
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            p = "%s" if DATABASE_URL else "?"
+            cursor.execute(
+                f"UPDATE dormant_restore_requests SET status = 'rejected' WHERE message_id = {p}",
+                (self.review_message.id,)
+            )
+            conn.commit()
+            cursor.close()
+            conn.close()
+        except Exception as e:
+            print(f"❌ 휴면 거절 DB 업데이트 오류: {e}")
+
+        # 관리자 채널 메시지 상태 업데이트 및 버튼 비활성화
+        try:
+            embed = self.review_message.embeds[0] if self.review_message.embeds else discord.Embed(title="🔓 휴면 해제 신청")
+            embed.title = "❌ 휴면 해제 신청 — 거절됨"
+            embed.color = discord.Color.red()
+            embed.add_field(name="🛡️ 처리 결과", value=f"거절 (처리자: {admin.mention})\n사유: {reason_str}", inline=False)
+            disabled_view = DormantReviewView(disabled=True)
+            await self.review_message.edit(embed=embed, view=disabled_view)
+        except Exception as e:
+            print(f"❌ 거절 메시지 수정 오류: {e}")
+
+        # 신청 유저에게 DM 안내
+        if guild:
+            target_member = guild.get_member(self.target_user_id)
+            if target_member:
+                try:
+                    await target_member.send(
+                        f"❌ **{guild.name}** 서버의 휴면 해제 신청이 거절되었습니다.\n"
+                        f"• 사유: {reason_str}\n"
+                        f"필요 시 관리자에게 문의해 주세요."
+                    )
+                except Exception:
+                    pass
+
+        await interaction.followup.send("❌ 휴면 해제 신청을 거절 처리했습니다.", ephemeral=True)
+
+
+class DormantApplyPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="휴면 해제 신청하기",
+        style=discord.ButtonStyle.primary,
+        emoji="🔓",
+        custom_id="btn_dormant_apply"
+    )
+    async def apply_restore_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        member = interaction.user
+        guild = interaction.guild
+        if not isinstance(member, discord.Member) or not guild:
+            await interaction.response.send_message("❌ 서버 내에서만 사용할 수 있습니다.", ephemeral=True)
+            return
+
+        dormant_extra_role = guild.get_role(DORMANT_EXTRA_ROLE_ID)
+        if not dormant_extra_role or dormant_extra_role not in member.roles:
+            await interaction.response.send_message("ℹ️ 휴면 상태의 유저만 신청할 수 있습니다.", ephemeral=True)
+            return
+
+        await interaction.response.send_modal(DormantRestoreModal())
+
+
+class DormantReviewView(discord.ui.View):
+    def __init__(self, disabled: bool = False):
+        super().__init__(timeout=None)
+        if disabled:
+            for item in self.children:
+                item.disabled = True
+
+    def _fetch_request(self, message_id: int):
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            p = "%s" if DATABASE_URL else "?"
+            cursor.execute(
+                f"SELECT user_id, reason, status FROM dormant_restore_requests WHERE message_id = {p}",
+                (message_id,)
+            )
+            row = cursor.fetchone()
+            cursor.close()
+            conn.close()
+            return row
+        except Exception as e:
+            print(f"❌ 휴면 신청 조회 오류: {e}")
+            return None
+
+    @discord.ui.button(label="승인", style=discord.ButtonStyle.success, emoji="✅", custom_id="btn_dormant_approve")
+    async def approve_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("❌ 관리자만 승인할 수 있습니다.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        row = self._fetch_request(interaction.message.id)
+        if not row:
+            await interaction.followup.send("❌ 신청 정보를 찾을 수 없습니다.", ephemeral=True)
+            return
+
+        target_user_id, _, status = int(row[0]), row[1], row[2]
+        if status != "pending":
+            await interaction.followup.send(f"ℹ️ 이미 처리된 신청입니다. (상태: `{status}`)", ephemeral=True)
+            return
+
+        guild = interaction.guild
+        target_member = guild.get_member(target_user_id)
+        if not target_member:
+            try:
+                target_member = await guild.fetch_member(target_user_id)
+            except Exception:
+                target_member = None
+
+        if not target_member:
+            await interaction.followup.send("❌ 해당 유저가 현재 서버에 존재하지 않습니다.", ephemeral=True)
+            return
+
+        ok, err_msg = await restore_dormant_member_by_admin(target_member, admin_name=interaction.user.display_name)
+        if not ok:
+            await interaction.followup.send(f"❌ 복구 실패: {err_msg}", ephemeral=True)
+            return
+
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            p = "%s" if DATABASE_URL else "?"
+            cursor.execute(
+                f"UPDATE dormant_restore_requests SET status = 'approved' WHERE message_id = {p}",
+                (interaction.message.id,)
+            )
+            conn.commit()
+            cursor.close()
+            conn.close()
+        except Exception as e:
+            print(f"❌ 휴면 승인 DB 업데이트 오류: {e}")
+
+        # 관리자 채널 메시지 상태 업데이트 및 버튼 비활성화
+        try:
+            embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed(title="🔓 휴면 해제 신청")
+            embed.title = "✅ 휴면 해제 신청 — 승인 완료"
+            embed.color = discord.Color.green()
+            embed.add_field(
+                name="🛡️ 처리 결과",
+                value=f"승인 완료 (처리자: {interaction.user.mention})\n일반 멤버 복구 · `[휴먼]` 제거 · 30일 유예 적용",
+                inline=False
+            )
+            await interaction.message.edit(embed=embed, view=DormantReviewView(disabled=True))
+        except Exception as e:
+            print(f"❌ 승인 메시지 수정 오류: {e}")
+
+        # 신청 유저에게 DM 알림
+        try:
+            await target_member.send(
+                f"🎉 **{guild.name}** 서버의 휴면 해제 신청이 승인되었습니다!\n"
+                f"일반 유저 역할로 복구되었으며 `[휴먼]` 닉네임이 해제되었습니다. 다시 반갑습니다!"
+            )
+        except Exception:
+            pass
+
+        await interaction.followup.send(f"✅ **{target_member.display_name}** 님의 휴면을 해제하고 일반 유저로 복구했습니다!", ephemeral=True)
+
+    @discord.ui.button(label="거절", style=discord.ButtonStyle.danger, emoji="❌", custom_id="btn_dormant_reject")
+    async def reject_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("❌ 관리자만 거절할 수 있습니다.", ephemeral=True)
+            return
+
+        row = self._fetch_request(interaction.message.id)
+        if not row:
+            await interaction.response.send_message("❌ 신청 정보를 찾을 수 없습니다.", ephemeral=True)
+            return
+
+        target_user_id, _, status = int(row[0]), row[1], row[2]
+        if status != "pending":
+            await interaction.response.send_message(f"ℹ️ 이미 처리된 신청입니다. (상태: `{status}`)", ephemeral=True)
+            return
+
+        await interaction.response.send_modal(DormantRejectModal(interaction.message, target_user_id))
+
+
+async def ensure_dormant_apply_panel(channel: discord.TextChannel, force_recreate: bool = False):
+    """
+    1번 채널(1581327961573818468)의 열람 권한을 휴면 유저 전용으로 맞추고,
+    휴면 해제 신청 버튼 패널을 생성/유지합니다.
+    """
+    await configure_dormant_apply_channel_permissions(channel)
+
+    embed = discord.Embed(
+        title="💤 휴면 계정 해제 신청",
+        description=(
+            "최근 30일간 음성 채널 누적 활동 시간이 1시간 이하로 확인되어 **휴면 상태**로 전환되었습니다.\n\n"
+            "다시 서버에서 활동하시려면 아래 **[🔓 휴면 해제 신청하기]** 버튼을 눌러\n"
+            "관리자에게 복귀 신청을 제출해 주세요!\n\n"
+            "• 관리자가 승인하면 일반 유저 역할로 복구되며 닉네임 앞 `[휴먼]`이 해제됩니다."
+        ),
+        color=discord.Color.blurple()
+    )
+    embed.set_footer(text="승인 처리 후 관리자의 확인 결과는 DM으로 안내됩니다.")
+
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        p = "%s" if DATABASE_URL else "?"
+        cursor.execute(f"SELECT message_id FROM dormant_panel WHERE channel_id = {p}", (channel.id,))
+        row = cursor.fetchone()
+        old_msg_id = row[0] if row else None
+
+        if not force_recreate and old_msg_id:
+            try:
+                old_msg = await channel.fetch_message(old_msg_id)
+                await old_msg.edit(embed=embed, view=DormantApplyPanelView())
+                cursor.close()
+                conn.close()
+                print(f"🔓 휴면 해제 신청 패널 유지/갱신 완료 (ID: {old_msg.id})")
+                return
+            except discord.NotFound:
+                cursor.execute(f"DELETE FROM dormant_panel WHERE channel_id = {p}", (channel.id,))
+                conn.commit()
+            except Exception:
+                pass
+        elif force_recreate and old_msg_id:
+            try:
+                old_msg = await channel.fetch_message(old_msg_id)
+                await old_msg.delete()
+            except Exception:
+                pass
+
+        new_msg = await channel.send(embed=embed, view=DormantApplyPanelView())
+        query = f"""
+        INSERT INTO dormant_panel (channel_id, message_id)
+        VALUES ({p}, {p})
+        ON CONFLICT (channel_id)
+        DO UPDATE SET message_id = EXCLUDED.message_id
+        """
+        cursor.execute(query, (channel.id, new_msg.id))
+        conn.commit()
+        cursor.close()
+        conn.close()
+        print(f"🔓 휴면 해제 신청 패널 생성 완료 (ID: {new_msg.id})")
+    except Exception as e:
+        print(f"❌ 휴면 해제 신청 패널 생성 오류: {e}")
 
 
 # # ==========================================
@@ -3060,11 +3777,14 @@ def format_clean_nickname(current_nick: str, target_status: str = "auto") -> str
         return current_nick
 
     # 1. 상태 판별 (auto인 경우 기존 상태 유지)
+    has_dormant = "[휴먼]" in current_nick
     has_spectate = "[관전]" in current_nick
     has_wait = "[대기]" in current_nick
 
     if target_status == "auto":
-        if has_spectate:
+        if has_dormant:
+            status_prefix = "[휴먼]"
+        elif has_spectate:
             status_prefix = "[관전]"
         elif has_wait:
             status_prefix = "[대기]"
@@ -3077,8 +3797,8 @@ def format_clean_nickname(current_nick: str, target_status: str = "auto") -> str
     else:
         status_prefix = None
 
-    # 2. 상태 태그 제거
-    text = re.sub(r'\[(관전|대기)\]\s*', '', current_nick)
+    # 2. 상태 태그 제거 (auto/명시적 상태 전환 시 중복 방지)
+    text = re.sub(r'\[(휴먼|관전|대기)\]\s*', '', current_nick)
 
     # 3. 레벨 태그 추출 ([Lv3], [LV2], [Lv.3], [lv 3] 등)
     level_pattern = r'\[(?:[Ll][Vv]|레벨)\.?\s*(\d+)\]'
@@ -4066,6 +4786,126 @@ async def cmd_thread_roster(ctx, *, 검색어: str = None):
 
 
 
+@tasks.loop(minutes=30)
+async def dormant_role_check_loop():
+    """30분마다 서버 멤버들의 최근 30일 누적 음성 시간(1시간 기준)을 점검해 미활동 유저를 휴면 전환합니다."""
+    if dormant_sync_lock.locked():
+        return
+    async with dormant_sync_lock:
+        for guild in bot.guilds:
+            try:
+                res = await sync_dormant_roles_for_guild(guild, dry_run=False)
+                if res["to_dormant"]:
+                    print(f"💤 [휴면 자동 점검] {guild.name}: 휴면 전환 {len(res['to_dormant'])}명")
+            except Exception as e:
+                print(f"❌ [휴면 자동 점검 오류] {guild.name}: {e}")
+
+@dormant_role_check_loop.before_loop
+async def before_dormant_role_check_loop():
+    await bot.wait_until_ready()
+    await asyncio.sleep(15)
+
+
+@bot.command(name="휴면점검", aliases=["휴면확인", "휴면명단"])
+@commands.has_permissions(administrator=True)
+async def cmd_check_dormant(ctx):
+    """[관리자 전용] 현재 기준(가입 30일↑ & 최근 30일 음성 누적 1시간 이하) 휴면 전환 대상자를 미리 확인합니다."""
+    res = await sync_dormant_roles_for_guild(ctx.guild, dry_run=True)
+
+    embed = discord.Embed(
+        title="💤 30일 미활동(휴면) 현황 점검",
+        description=(
+            f"📌 **전환 기준:** 서버 가입 `30일` 이상 · 최근 `30일` 음성 누적 **`1시간(60분)` 이하** (관리자·승인 유예 30일 제외)\n"
+            f"🔓 **복구 방식:** 휴면 전용 채널(<#{DORMANT_APPLY_CHANNEL_ID}>) 신청 후 **관리자 승인** (또는 `!휴면해제 @유저`)"
+        ),
+        color=discord.Color.gold()
+    )
+
+    to_dormant = res["to_dormant"]
+    if to_dormant:
+        lines = [f"• {m.display_name} (<@{m.id}>) — 최근 30일 `{sec // 60}분`" for m, sec in to_dormant[:15]]
+        if len(to_dormant) > 15:
+            lines.append(f"... 외 {len(to_dormant) - 15}명")
+        embed.add_field(name=f"⬇️ 휴면 전환 예정 ({len(to_dormant)}명)", value="\n".join(lines), inline=False)
+    else:
+        embed.add_field(name="⬇️ 휴면 전환 예정 (0명)", value="현재 새로 휴면 전환될 유저가 없습니다.", inline=False)
+
+    cur_dormant = res["current_dormant"]
+    embed.add_field(
+        name=f"💤 현재 휴면 역할 보유 ({len(cur_dormant)}명)",
+        value="즉시 전환을 반영하려면 `!휴면동기화`를 입력하세요.",
+        inline=False
+    )
+    embed.set_footer(text="30분마다 자동으로 휴면 대상자를 점검 및 전환합니다.")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="휴면동기화", aliases=["휴면적용"])
+@commands.has_permissions(administrator=True)
+async def cmd_sync_dormant(ctx):
+    """[관리자 전용] 30일 미활동(음성 누적 1시간 이하) 휴면 역할 전환을 즉시 실행합니다."""
+    if dormant_sync_lock.locked():
+        await ctx.send("⏳ 이미 휴면 역할 동기화가 진행 중입니다. 잠시 후 다시 시도해 주세요.")
+        return
+
+    status_msg = await ctx.send("🔄 30일 누적 음성 시간 기준으로 휴면 전환을 진행하는 중입니다...")
+    async with dormant_sync_lock:
+        res = await sync_dormant_roles_for_guild(ctx.guild, dry_run=False)
+
+    embed = discord.Embed(
+        title="✅ 휴면 역할 동기화 완료",
+        color=discord.Color.green()
+    )
+    embed.add_field(name="💤 휴면 전환", value=f"**{len(res['to_dormant'])}명**", inline=True)
+    embed.add_field(name="📋 현재 총 휴면", value=f"**{len(res['current_dormant']) + len(res['to_dormant'])}명**", inline=True)
+    if res["errors"] > 0:
+        embed.add_field(name="⚠️ 실패(권한/서열)", value=f"**{res['errors']}건**", inline=True)
+    await status_msg.edit(content=None, embed=embed)
+
+
+@bot.command(name="휴면해제", aliases=["휴면복구"])
+@commands.has_permissions(administrator=True)
+async def cmd_restore_dormant(ctx, member: discord.Member = None):
+    """[관리자 전용] 지정한 유저의 휴면을 즉시 해제하고 일반 멤버로 복구합니다. (30일 유예 적용)"""
+    if not member:
+        await ctx.send("❌ 사용법: `!휴면해제 @유저`")
+        return
+
+    ok, err_msg = await restore_dormant_member_by_admin(member, admin_name=ctx.author.display_name)
+    if not ok:
+        await ctx.send(f"❌ 휴면 해제 실패: {err_msg}")
+        return
+
+    # 대기 중인 신청서가 있다면 승인 완료로 정리
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        p = "%s" if DATABASE_URL else "?"
+        cursor.execute(
+            f"UPDATE dormant_restore_requests SET status = 'approved' WHERE user_id = {p} AND status = 'pending'",
+            (member.id,)
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
+    except Exception:
+        pass
+
+    await ctx.send(f"✅ **{member.display_name}** (<@{member.id}>) 님의 휴면을 해제하고 일반 유저로 복구했습니다! *(30일 유예 적용)*")
+
+
+@bot.command(name="휴면패널", aliases=["휴면버튼"])
+@commands.has_permissions(administrator=True)
+async def cmd_create_dormant_panel(ctx):
+    """[관리자 전용] 휴면 해제 신청 채널(1581327961573818468)의 권한을 설정하고 신청 버튼 패널을 재생성합니다."""
+    target_ch = ctx.guild.get_channel(DORMANT_APPLY_CHANNEL_ID) or ctx.channel
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+    await ensure_dormant_apply_panel(target_ch, force_recreate=True)
+
+
 @bot.event
 async def on_ready():
     print(f"✅ 로그인 성공: {bot.user.name} ({bot.user.id})")
@@ -4079,6 +4919,8 @@ async def on_ready():
 #     bot.add_view(ShopPanelView())
     bot.add_view(StatusNicknameView())
     bot.add_view(IntroButtonView())
+    bot.add_view(DormantApplyPanelView())
+    bot.add_view(DormantReviewView())
     
     # 2. 지정된 채널에 패널 메시지가 있는지 확인 및 자동 복구/생성
     target_channel_id = 1513160056214913144
@@ -4165,6 +5007,23 @@ async def on_ready():
     # 4. 일일 데이터 정렬/분할 스케줄러 태스크 시작
     asyncio.create_task(daily_reset_task())
     print("⏰ 일일 음성 채널 데이터 정리 태스크 시작 완료")
+
+    # 2-4. 휴면 해제 신청 채널(1581327961573818468) 권한(휴면 유저 전용) 및 신청 패널 자동 생성/확인
+    dormant_apply_channel = bot.get_channel(DORMANT_APPLY_CHANNEL_ID)
+    if not dormant_apply_channel:
+        try:
+            dormant_apply_channel = await bot.fetch_channel(DORMANT_APPLY_CHANNEL_ID)
+        except Exception:
+            dormant_apply_channel = None
+    if dormant_apply_channel and isinstance(dormant_apply_channel, discord.TextChannel):
+        await ensure_dormant_apply_panel(dormant_apply_channel, force_recreate=False)
+    else:
+        print(f"❌ 오류: 휴면 해제 신청 채널 ID {DORMANT_APPLY_CHANNEL_ID}를 찾을 수 없습니다.")
+
+    # 4-1. 30일 미활동(누적 1시간 이하) 휴면 역할 자동 점검 루프 시작
+    if not dormant_role_check_loop.is_running():
+        dormant_role_check_loop.start()
+        print("💤 30일 미활동 휴면 역할 자동 점검 루프 시작 완료 (30분 주기)")
     
 #     # 5. 시즌 패스 XP 적립 루프 시작
 #     if not voice_xp_loop.is_running():
