@@ -692,7 +692,7 @@ def register_dashboard_routes(app, ctx: dict):
                 norm = re.sub(r'[\s\?？!！·・|:\-/]+', '', (txt or '').strip())
                 if not norm:
                     return True
-                if "어떤게임하시나요" in norm or "파티하자" in norm:
+                if "어떤게임하시나요" in norm or "파티하자" in norm or "게임하자" in norm:
                     return True
                 if norm in ("상태메시지없음", "설정된상태메시지없음"):
                     return True
@@ -705,7 +705,7 @@ def register_dashboard_routes(app, ctx: dict):
             display_title = ch_name
             display_status = clean_status
             if _is_placeholder_title(ch_name):
-                suffix = re.sub(r'^.*?(?:어떤\s*게임\s*하시나요|파티\s*하자)\??[\s\|·・:\-/]*', '', ch_name).strip()
+                suffix = re.sub(r'^.*?(?:어떤\s*게임\s*하시나요|파티\s*하자|게임\s*하자)\??[\s\|·・:\-/]*', '', ch_name).strip()
                 if clean_status:
                     display_title = clean_status
                     display_status = ""
