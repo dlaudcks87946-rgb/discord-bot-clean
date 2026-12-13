@@ -1146,6 +1146,7 @@ DORMANT_REVIEW_CHANNEL_ID = 1518304536136253674  # 2번 채널: 관리자 승인
 DORMANT_NICK_PREFIX = "[휴먼]"                # 휴면 시 닉네임 앞 접두사
 DORMANT_DAYS_THRESHOLD = 30                  # 기준 기간: 최근 30일 (복구 승인 후 유예 기간도 30일)
 DORMANT_MIN_SECONDS = 3600                   # 기준 시간: 누적 1시간(3600초) 초과 시 활동 인정 (이하면 휴면)
+OLD_DORMANT_ROLE_ID = 1581289374082007233    # 이전 휴면 역할 (잔존 시 함께 정리)
 DORMANT_EXEMPT_ROLE_IDS = {1581669130329661561, 1348346244665446511}  # 휴면 전환 제외 역할 목록
 dormant_sync_lock = asyncio.Lock()
 
@@ -1335,21 +1336,22 @@ async def restore_dormant_member_by_admin(member: discord.Member, admin_name: st
     member_role = guild.get_role(MEMBER_ROLE_ID)
     dormant_base_role = guild.get_role(DORMANT_BASE_ROLE_ID)
     dormant_extra_role = guild.get_role(DORMANT_EXTRA_ROLE_ID)
+    old_dormant_role = guild.get_role(OLD_DORMANT_ROLE_ID)
     bot_top_role = guild.me.top_role if guild.me else None
 
     try:
         roles_to_remove = []
-        if dormant_extra_role and dormant_extra_role in member.roles:
-            roles_to_remove.append(dormant_extra_role)
-        if dormant_base_role and dormant_base_role in member.roles:
-            roles_to_remove.append(dormant_base_role)
+        for dr in (dormant_extra_role, dormant_base_role, old_dormant_role):
+            if dr and dr in member.roles:
+                if bot_top_role is None or dr < bot_top_role:
+                    roles_to_remove.append(dr)
         if roles_to_remove:
             await member.remove_roles(*roles_to_remove, reason=f"관리자({admin_name}) 휴면 해제 승인")
 
         saved_role_ids = pop_dormant_user_roles(member.id)
         roles_to_add = []
         for rid in saved_role_ids:
-            if rid in (DORMANT_BASE_ROLE_ID, DORMANT_EXTRA_ROLE_ID):
+            if rid in (DORMANT_BASE_ROLE_ID, DORMANT_EXTRA_ROLE_ID, OLD_DORMANT_ROLE_ID):
                 continue
             r = guild.get_role(rid)
             if r and not r.managed and r != guild.default_role and r not in member.roles:
@@ -1357,7 +1359,8 @@ async def restore_dormant_member_by_admin(member: discord.Member, admin_name: st
                     roles_to_add.append(r)
 
         if not roles_to_add and member_role and member_role not in member.roles:
-            roles_to_add.append(member_role)
+            if bot_top_role is None or member_role < bot_top_role:
+                roles_to_add.append(member_role)
 
         if roles_to_add:
             await member.add_roles(*roles_to_add, reason=f"관리자({admin_name}) 휴면 해제 승인 - 기존 역할 복구")
@@ -1383,12 +1386,14 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
         "to_restore": [],
         "current_dormant": [],
         "errors": 0,
+        "error_details": [],
     }
     if not guild:
         return result
 
     dormant_base_role = guild.get_role(DORMANT_BASE_ROLE_ID)
     dormant_extra_role = guild.get_role(DORMANT_EXTRA_ROLE_ID)
+    old_dormant_role = guild.get_role(OLD_DORMANT_ROLE_ID)
     if not dormant_base_role or not dormant_extra_role:
         print(
             f"⚠️ [휴면 점검 스킵] {guild.name}: "
@@ -1409,32 +1414,44 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
 
         recent_sec = recent_map.get(member.id, 0)
         has_dormant_extra = dormant_extra_role in member.roles
+        has_dormant_base = dormant_base_role in member.roles
+        has_old_dormant = (old_dormant_role is not None and old_dormant_role in member.roles)
+        has_dormant_nick = bool(member.nick and DORMANT_NICK_PREFIX in member.nick)
+        saved_rids = saved_roles_map.get(member.id, [])
+        is_exempt_now = any(r.id in DORMANT_EXEMPT_ROLE_IDS for r in member.roles)
+        was_exempt_before = any(rid in DORMANT_EXEMPT_ROLE_IDS for rid in saved_rids)
 
-        if has_dormant_extra:
-            # 이미 휴면 전환된 유저라도 제외 역할(1581669130329661561, 1348346244665446511)을
-            # 현재 보유 중이거나, 휴면 전 백업 역할에 포함되어 있으면 자동 원상복구
-            saved_rids = saved_roles_map.get(member.id, [])
-            is_exempt_now = any(r.id in DORMANT_EXEMPT_ROLE_IDS for r in member.roles)
-            was_exempt_before = any(rid in DORMANT_EXEMPT_ROLE_IDS for rid in saved_rids)
-            if is_exempt_now or was_exempt_before or member.guild_permissions.administrator:
+        # 1) 제외 역할(1581669130329661561, 1348346244665446511)을 현재 보유 중이거나 백업에 있는데
+        #    휴면 관련 역할(1581294009626660946, 1369712767631626313, 1581289374082007233) 또는 [휴먼] 닉네임·백업이 있으면 무조건 휴면 해제!
+        if is_exempt_now or was_exempt_before:
+            if has_dormant_extra or has_dormant_base or has_old_dormant or has_dormant_nick or saved_rids:
                 result["to_restore"].append((member, recent_sec))
                 if not dry_run:
-                    ok, err_msg = await restore_dormant_member_by_admin(member, admin_name="제외역할 자동복구")
+                    ok, err_msg = await restore_dormant_member_by_admin(member, admin_name="제외역할 휴면해제")
                     if not ok:
                         result["errors"] += 1
-                        print(f"❌ [제외역할 자동복구 실패] {member.display_name}: {err_msg}")
+                        result["error_details"].append(f"{member.display_name}: {err_msg}")
+                        print(f"❌ [제외역할 휴면해제 실패] {member.display_name}: {err_msg}")
+                    await asyncio.sleep(0.5)
+            continue
+
+        # 2) 이미 휴면 상태인 유저 처리
+        if has_dormant_extra:
+            if member.guild_permissions.administrator:
+                result["to_restore"].append((member, recent_sec))
+                if not dry_run:
+                    ok, err_msg = await restore_dormant_member_by_admin(member, admin_name="관리자 휴면해제")
+                    if not ok:
+                        result["errors"] += 1
+                        result["error_details"].append(f"{member.display_name}: {err_msg}")
                     await asyncio.sleep(0.5)
                 continue
 
             result["current_dormant"].append((member, recent_sec))
             continue
 
-        # 관리자 권한 보유자는 휴면 전환에서 제외
+        # 3) 관리자 권한 보유자는 휴면 전환에서 제외
         if member.guild_permissions.administrator:
-            continue
-
-        # 휴면 제외 역할 보유자는 휴면 전환에서 제외
-        if any(r.id in DORMANT_EXEMPT_ROLE_IDS for r in member.roles):
             continue
 
         # 서버 가입 후 30일 이상 경과한 유저만 휴면 전환 대상
@@ -4963,10 +4980,18 @@ async def cmd_sync_dormant(ctx):
         color=discord.Color.green()
     )
     embed.add_field(name="💤 휴면 전환", value=f"**{len(res['to_dormant'])}명**", inline=True)
-    embed.add_field(name="🌟 제외역할 복구", value=f"**{len(res['to_restore'])}명**", inline=True)
+    embed.add_field(name="🌟 제외역할 해제", value=f"**{len(res['to_restore'])}명**", inline=True)
     embed.add_field(name="📋 현재 총 휴면", value=f"**{len(res['current_dormant']) + len(res['to_dormant'])}명**", inline=True)
+    if res["to_restore"]:
+        restored_lines = [f"• {m.display_name} (<@{m.id}>)" for m, _ in res["to_restore"][:15]]
+        if len(res["to_restore"]) > 15:
+            restored_lines.append(f"... 외 {len(res['to_restore']) - 15}명")
+        embed.add_field(name="🔓 휴면 해제된 제외역할 유저", value="\n".join(restored_lines), inline=False)
     if res["errors"] > 0:
-        embed.add_field(name="⚠️ 실패(권한/서열)", value=f"**{res['errors']}건**", inline=True)
+        err_text = f"**{res['errors']}건**"
+        if res.get("error_details"):
+            err_text += "\n" + "\n".join(res["error_details"][:5])
+        embed.add_field(name="⚠️ 실패(권한/서열)", value=err_text, inline=False)
     await status_msg.edit(content=None, embed=embed)
 
 
