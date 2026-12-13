@@ -2799,18 +2799,16 @@ async def ensure_dormant_apply_panel(channel: discord.TextChannel, force_recreat
 #     return embed
 
 
-# Flask Web Server to keep the bot alive
+# Flask Web Server (실시간 웹 대시보드 + Keep-Alive)
 app = Flask('')
-
-@app.route('/')
-def home():
-    return "Bot is alive!"
+WEB_ROSTER_CACHE = {}  # thread_id -> {"records": list, "updated_at": float}
 
 def run():
-    app.run(host='0.0.0.0', port=3000)
+    port = int(os.getenv("PORT", 3000))
+    app.run(host='0.0.0.0', port=port, use_reloader=False)
 
 def keep_alive():
-    t = Thread(target=run)
+    t = Thread(target=run, daemon=True)
     t.start()
 
 # Intents configuration
@@ -4605,6 +4603,7 @@ async def fetch_thread_members_data(bot_instance, guild: discord.Guild, thread_i
     # 1레벨부터 오름차순 정렬 (레벨 동일 시 닉네임 가나다순)
     records_list = list(user_records.values())
     records_list.sort(key=lambda x: (x["level"], x["display_name"].lower()))
+    WEB_ROSTER_CACHE[thread_id] = {"records": records_list, "updated_at": time.time()}
     return records_list, None
 
 
@@ -7710,7 +7709,40 @@ async def on_guild_channel_delete(channel):
 
 
 # Run Flask server and start Discord bot
+def setup_web_dashboard():
+    try:
+        from dashboard_web import register_dashboard_routes
+        register_dashboard_routes(app, {
+            "bot": bot,
+            "get_kst_now": get_kst_now,
+            "get_current_date": get_current_date,
+            "get_db_connection": get_db_connection,
+            "active_sessions": active_sessions,
+            "is_excluded_voice_channel": is_excluded_voice_channel,
+            "get_realtime_today_stats": get_realtime_today_stats,
+            "get_realtime_cumulative_stats": get_realtime_cumulative_stats,
+            "get_monthly_voice_stats": get_monthly_voice_stats,
+            "get_available_months": get_available_months,
+            "get_inactive_members": get_inactive_members,
+            "get_recent_voice_seconds_map": get_recent_voice_seconds_map,
+            "get_dormant_grace_map": get_dormant_grace_map,
+            "get_all_dormant_saved_roles_map": get_all_dormant_saved_roles_map,
+            "get_monthly_active_session_dates": get_monthly_active_session_dates,
+            "get_date_game_sessions": get_date_game_sessions,
+            "fetch_thread_members_data": fetch_thread_members_data,
+            "TARGET_ROSTER_THREADS": TARGET_ROSTER_THREADS,
+            "WEB_ROSTER_CACHE": WEB_ROSTER_CACHE,
+            "DORMANT_EXTRA_ROLE_ID": DORMANT_EXTRA_ROLE_ID,
+            "DORMANT_EXEMPT_ROLE_IDS": DORMANT_EXEMPT_ROLE_IDS,
+            "DORMANT_DAYS_THRESHOLD": DORMANT_DAYS_THRESHOLD,
+            "DORMANT_MIN_SECONDS": DORMANT_MIN_SECONDS,
+        })
+        print("🌐 실시간 웹 대시보드 라우트 등록 완료!")
+    except Exception as web_err:
+        print(f"❌ 웹 대시보드 초기화 오류: {web_err}")
+
 if __name__ == "__main__":
+    setup_web_dashboard()
     keep_alive()
     token = os.getenv("TOKEN")
     if token:
