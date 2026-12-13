@@ -194,6 +194,29 @@ def init_db():
         pass
 
     cursor.execute(f"""
+    CREATE TABLE IF NOT EXISTS web_notices (
+        id {id_col_type},
+        tag TEXT,
+        title TEXT,
+        content TEXT,
+        event_time TEXT,
+        created_by TEXT,
+        created_at TEXT
+    )
+    """)
+
+    cursor.execute(f"""
+    CREATE TABLE IF NOT EXISTS web_suggestions (
+        id {id_col_type},
+        category TEXT,
+        title TEXT,
+        content TEXT,
+        status TEXT DEFAULT 'unread',
+        created_at TEXT
+    )
+    """)
+
+    cursor.execute(f"""
     CREATE TABLE IF NOT EXISTS voice_game_sessions (
         session_id {id_col_type},
         session_date TEXT,
@@ -7739,6 +7762,13 @@ def setup_web_dashboard():
             "DORMANT_EXEMPT_ROLE_IDS": DORMANT_EXEMPT_ROLE_IDS,
             "DORMANT_DAYS_THRESHOLD": DORMANT_DAYS_THRESHOLD,
             "DORMANT_MIN_SECONDS": DORMANT_MIN_SECONDS,
+            "DATABASE_URL": DATABASE_URL,
+            "dormant_sync_lock": dormant_sync_lock,
+            "sync_dormant_roles_for_guild": sync_dormant_roles_for_guild,
+            "restore_dormant_member_by_admin": restore_dormant_member_by_admin,
+            "DormantReviewView": DormantReviewView,
+            "DORMANT_REVIEW_CHANNEL_ID": DORMANT_REVIEW_CHANNEL_ID,
+            "get_user_recent_voice_seconds": get_user_recent_voice_seconds,
         })
         print("🌐 실시간 웹 대시보드 라우트 등록 완료!")
     except Exception as web_err:
