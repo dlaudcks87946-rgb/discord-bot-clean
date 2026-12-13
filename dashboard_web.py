@@ -31,7 +31,7 @@ def _strip_nick_tags(name: str) -> str:
     return re.sub(r'\s+', ' ', cleaned).strip().lower()
 
 
-def _resolve_member_info(guild, user_id: int) -> dict:
+def _resolve_member_info(guild, user_id: int, fallback_nick: str = "") -> dict:
     if guild:
         member = guild.get_member(user_id)
         if member:
@@ -42,13 +42,72 @@ def _resolve_member_info(guild, user_id: int) -> dict:
                 "avatar_url": str(member.display_avatar.url),
                 "in_server": True,
             }
+    disp = f"{fallback_nick} (퇴장)" if fallback_nick else f"알수없음 ({user_id})"
     return {
         "user_id": str(user_id),
-        "display_name": f"알수없음 ({user_id})",
-        "username": str(user_id),
+        "display_name": disp,
+        "username": fallback_nick or str(user_id),
         "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png",
         "in_server": False,
     }
+
+
+def _parse_session_participants(p_raw, guild=None) -> list:
+    """
+    voice_game_sessions.participants 컬럼을 파싱해
+    [{"key": str, "user_id": str, "name": str}, ...] 리스트로 반환합니다.
+    호야.py는 {"user_id": "nickname"} 딕셔너리 JSON으로 저장하며,
+    구형 리스트 형식도 함께 호환 처리합니다.
+    """
+    if p_raw is None:
+        return []
+    parsed = p_raw
+    if isinstance(p_raw, str):
+        try:
+            parsed = json.loads(p_raw)
+        except Exception:
+            return []
+
+    uniq = {}
+    if isinstance(parsed, dict):
+        for raw_k, raw_v in parsed.items():
+            uid_str = str(raw_k).strip()
+            saved_nick = str(raw_v).strip() if raw_v is not None else ""
+            resolved_nick = saved_nick
+            if guild and uid_str.isdigit():
+                m = guild.get_member(int(uid_str))
+                if m:
+                    resolved_nick = m.display_name
+            if not resolved_nick:
+                resolved_nick = uid_str
+            if not resolved_nick:
+                continue
+            key = f"id:{uid_str}" if uid_str.isdigit() else f"name:{_strip_nick_tags(resolved_nick) or resolved_nick.lower()}"
+            uniq[key] = {
+                "key": key,
+                "user_id": uid_str if uid_str.isdigit() else "",
+                "name": resolved_nick,
+            }
+    elif isinstance(parsed, (list, tuple)):
+        for item in parsed:
+            s_val = str(item).strip()
+            if not s_val:
+                continue
+            uid_str = ""
+            resolved_nick = s_val
+            if s_val.isdigit():
+                uid_str = s_val
+                if guild:
+                    m = guild.get_member(int(s_val))
+                    if m:
+                        resolved_nick = m.display_name
+            key = f"id:{uid_str}" if uid_str else f"name:{_strip_nick_tags(resolved_nick) or resolved_nick.lower()}"
+            uniq[key] = {
+                "key": key,
+                "user_id": uid_str,
+                "name": resolved_nick,
+            }
+    return list(uniq.values())
 
 
 def register_dashboard_routes(app, ctx: dict):
@@ -61,6 +120,48 @@ def register_dashboard_routes(app, ctx: dict):
 
     def db_placeholder() -> str:
         return "%s" if ctx.get("DATABASE_URL") else "?"
+
+    def lookup_fallback_nicknames(user_ids) -> dict:
+        """서버에 없는 유저 ID의 최근 기록된 닉네임을 DB에서 찾아 {int_uid: nick}으로 반환합니다."""
+        missing = [int(u) for u in set(user_ids) if str(u).isdigit()]
+        if not missing:
+            return {}
+        found = {}
+        try:
+            conn = ctx["get_db_connection"]()
+            cursor = conn.cursor()
+            p = db_placeholder()
+            placeholders = ",".join([p] * len(missing))
+            try:
+                cursor.execute(
+                    f"SELECT user_id, user_name FROM voice_activity_logs WHERE user_id IN ({placeholders}) AND user_name IS NOT NULL AND user_name != '' ORDER BY id DESC",
+                    tuple(missing),
+                )
+                for uid, uname in cursor.fetchall():
+                    uid_i = int(uid)
+                    if uid_i not in found and uname:
+                        found[uid_i] = str(uname).strip()
+            except Exception:
+                pass
+            still_missing = [u for u in missing if u not in found]
+            if still_missing:
+                ph2 = ",".join([p] * len(still_missing))
+                try:
+                    cursor.execute(
+                        f"SELECT creator_id, creator_nick FROM voice_game_sessions WHERE creator_id IN ({ph2}) AND creator_nick IS NOT NULL AND creator_nick != '' ORDER BY session_id DESC",
+                        tuple(still_missing),
+                    )
+                    for uid, cnick in cursor.fetchall():
+                        uid_i = int(uid)
+                        if uid_i not in found and cnick:
+                            found[uid_i] = str(cnick).strip()
+                except Exception:
+                    pass
+            cursor.close()
+            conn.close()
+        except Exception:
+            pass
+        return found
 
     def get_primary_guild():
         bot = ctx["bot"]
@@ -341,33 +442,31 @@ def register_dashboard_routes(app, ctx: dict):
             cursor.close()
             conn.close()
 
-            buddy_stats = {}  # clean_name -> {"label": str, "count": int, "minutes": int}
+            buddy_stats = {}  # key -> {"name": str, "count": int, "minutes": int}
+            target_uid_str = str(user_id)
             for p_raw, dur_min in rows:
-                try:
-                    plist = json.loads(p_raw) if isinstance(p_raw, str) else []
-                except Exception:
-                    continue
+                plist = _parse_session_participants(p_raw, guild)
                 if not plist:
                     continue
 
                 matched_self = False
-                for pname in plist:
-                    p_low = str(pname).strip().lower()
-                    p_strip = _strip_nick_tags(str(pname))
-                    if p_low in target_names or (p_strip and p_strip in target_names):
+                for p_item in plist:
+                    p_low = p_item["name"].strip().lower()
+                    p_strip = _strip_nick_tags(p_item["name"])
+                    if p_item["user_id"] == target_uid_str or p_low in target_names or (p_strip and p_strip in target_names):
                         matched_self = True
                         break
                 if not matched_self:
                     continue
 
                 d_min = int(dur_min or 0)
-                for pname in plist:
-                    p_str = str(pname).strip()
-                    p_low = p_str.lower()
+                for p_item in plist:
+                    p_str = p_item["name"]
+                    p_low = p_str.strip().lower()
                     p_strip = _strip_nick_tags(p_str)
-                    if p_low in target_names or (p_strip and p_strip in target_names):
+                    if p_item["user_id"] == target_uid_str or p_low in target_names or (p_strip and p_strip in target_names):
                         continue
-                    key = p_strip or p_low
+                    key = p_item["key"]
                     if key not in buddy_stats:
                         buddy_stats[key] = {"name": p_str, "count": 0, "minutes": 0}
                     else:
@@ -542,6 +641,7 @@ def register_dashboard_routes(app, ctx: dict):
     # =========================
     @app.route("/api/calendar", methods=["GET"])
     def api_calendar():
+        guild = get_primary_guild()
         now_kst = ctx["get_kst_now"]()
         try:
             year = int(request.args.get("year", now_kst.year))
@@ -586,11 +686,7 @@ def register_dashboard_routes(app, ctx: dict):
                 p_raw = s[8] or "[]"
                 is_act = bool(s[9] == 1)
 
-            participants = []
-            try:
-                participants = json.loads(p_raw) if isinstance(p_raw, str) else list(p_raw)
-            except Exception:
-                participants = []
+            participants = [item["name"] for item in _parse_session_participants(p_raw, guild)]
 
             if is_act and dur_min == 0 and start_t:
                 try:
@@ -1197,11 +1293,22 @@ def register_dashboard_routes(app, ctx: dict):
         guild = get_primary_guild()
         now_kst = ctx["get_kst_now"]()
 
-        # 1. 역대 전체 누적 TOP 3
+        # 1. 역대 전체 누적 TOP 3 & 2. 이번 달 최다 활동왕 MVP TOP 3
         cum_raw = ctx["get_realtime_cumulative_stats"]()
+        m_data = ctx["get_monthly_voice_stats"](now_kst.year, now_kst.month)
+        month_raw = m_data.get("rankings", [])[:3]
+
+        missing_uids = []
+        for uid, _ in list(cum_raw[:3]) + list(month_raw):
+            uid_i = int(uid)
+            if not (guild and guild.get_member(uid_i)):
+                missing_uids.append(uid_i)
+        fallback_nicks = lookup_fallback_nicknames(missing_uids)
+
         all_time_top = []
         for idx, (uid, secs) in enumerate(cum_raw[:3], start=1):
-            info = _resolve_member_info(guild, int(uid))
+            uid_i = int(uid)
+            info = _resolve_member_info(guild, uid_i, fallback_nick=fallback_nicks.get(uid_i, ""))
             all_time_top.append({
                 "rank": idx,
                 "user_id": info["user_id"],
@@ -1211,11 +1318,10 @@ def register_dashboard_routes(app, ctx: dict):
                 "hours": round(secs / 3600.0, 1),
             })
 
-        # 2. 이번 달 최다 활동왕 MVP TOP 3
-        m_data = ctx["get_monthly_voice_stats"](now_kst.year, now_kst.month)
         month_top = []
-        for idx, (uid, secs) in enumerate(m_data.get("rankings", [])[:3], start=1):
-            info = _resolve_member_info(guild, int(uid))
+        for idx, (uid, secs) in enumerate(month_raw, start=1):
+            uid_i = int(uid)
+            info = _resolve_member_info(guild, uid_i, fallback_nick=fallback_nicks.get(uid_i, ""))
             month_top.append({
                 "rank": idx,
                 "user_id": info["user_id"],
@@ -1240,41 +1346,66 @@ def register_dashboard_routes(app, ctx: dict):
             cursor.close()
             conn.close()
 
-            pair_stats = {}   # (k1, k2) -> {"a": name1, "b": name2, "count": int, "minutes": int}
-            solo_stats = {}   # k -> {"name": name, "count": int, "minutes": int}
+            pair_stats = {}   # (k1, k2) -> {"a": name1, "b": name2, "a_id": uid1, "b_id": uid2, "count": int, "minutes": int}
+            solo_stats = {}   # k -> {"name": name, "user_id": uid, "count": int, "minutes": int}
             for p_raw, dur_min in rows:
-                try:
-                    plist = json.loads(p_raw) if isinstance(p_raw, str) else []
-                except Exception:
+                plist = _parse_session_participants(p_raw, guild)
+                if not plist:
                     continue
-                # 중복 제거 (순수 닉네임 기준)
-                uniq = {}
-                for raw_n in plist:
-                    s_n = str(raw_n).strip()
-                    if not s_n:
-                        continue
-                    key = _strip_nick_tags(s_n) or s_n.lower()
-                    uniq[key] = s_n
+                uniq = {item["key"]: item for item in plist}
                 d_min = int(dur_min or 0)
                 keys = sorted(uniq.keys())
                 for k in keys:
+                    item = uniq[k]
                     if k not in solo_stats:
-                        solo_stats[k] = {"name": uniq[k], "count": 0, "minutes": 0}
+                        solo_stats[k] = {"name": item["name"], "user_id": item["user_id"], "count": 0, "minutes": 0}
                     else:
-                        solo_stats[k]["name"] = uniq[k]
+                        solo_stats[k]["name"] = item["name"]
+                        if item["user_id"]:
+                            solo_stats[k]["user_id"] = item["user_id"]
                     solo_stats[k]["count"] += 1
                     solo_stats[k]["minutes"] += d_min
 
                 for i in range(len(keys)):
                     for j in range(i + 1, len(keys)):
                         pk = (keys[i], keys[j])
+                        item_a = uniq[keys[i]]
+                        item_b = uniq[keys[j]]
                         if pk not in pair_stats:
-                            pair_stats[pk] = {"a": uniq[keys[i]], "b": uniq[keys[j]], "count": 0, "minutes": 0}
+                            pair_stats[pk] = {
+                                "a": item_a["name"],
+                                "b": item_b["name"],
+                                "a_id": item_a["user_id"],
+                                "b_id": item_b["user_id"],
+                                "count": 0,
+                                "minutes": 0,
+                            }
                         else:
-                            pair_stats[pk]["a"] = uniq[keys[i]]
-                            pair_stats[pk]["b"] = uniq[keys[j]]
+                            pair_stats[pk]["a"] = item_a["name"]
+                            pair_stats[pk]["b"] = item_b["name"]
                         pair_stats[pk]["count"] += 1
                         pair_stats[pk]["minutes"] += d_min
+
+            # 만약 순수 숫자 ID만 남은 참가자가 있다면 DB fallback 닉네임으로 보정
+            digit_uids = []
+            for v in list(solo_stats.values()):
+                if v["name"].isdigit():
+                    digit_uids.append(int(v["name"]))
+            for v in list(pair_stats.values()):
+                if v["a"].isdigit():
+                    digit_uids.append(int(v["a"]))
+                if v["b"].isdigit():
+                    digit_uids.append(int(v["b"]))
+            if digit_uids:
+                fb_map = lookup_fallback_nicknames(digit_uids)
+                for v in solo_stats.values():
+                    if v["name"].isdigit() and int(v["name"]) in fb_map:
+                        v["name"] = fb_map[int(v["name"])]
+                for v in pair_stats.values():
+                    if v["a"].isdigit() and int(v["a"]) in fb_map:
+                        v["a"] = fb_map[int(v["a"])]
+                    if v["b"].isdigit() and int(v["b"]) in fb_map:
+                        v["b"] = fb_map[int(v["b"])]
 
             duos = sorted(pair_stats.values(), key=lambda x: (-x["count"], -x["minutes"]))[:5]
             party_kings = sorted(solo_stats.values(), key=lambda x: (-x["count"], -x["minutes"]))[:5]
@@ -2457,40 +2588,53 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   function selectCalDate(dateStr) { calSelectedDate = dateStr; loadCalendar(); }
 
   async function loadCalendar() {
-    const params = new URLSearchParams({ year: calYear, month: calMonth });
-    if (calSelectedDate) params.set('date', calSelectedDate);
-    const res = await fetch('/api/calendar?' + params.toString());
-    const data = await res.json();
-    calYear = data.year; calMonth = data.month; calSelectedDate = data.selected_date;
-    document.getElementById('calTitle').textContent = `${data.year}년 ${data.month}월`;
-    document.getElementById('calSelectedTitle').textContent = `📅 ${data.selected_date} 파티 기록 (${data.sessions.length}건)`;
-
-    let cells = '';
-    for (let i = 0; i < data.first_weekday_sun0; i++) cells += '<div class="cal-cell empty"></div>';
-    for (let d = 1; d <= data.days_in_month; d++) {
-      const ds = `${data.year}-${String(data.month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-      const cnt = data.date_counts[ds] || 0;
-      const cls = ['cal-cell', ds === data.selected_date ? 'selected' : '', ds === data.today_str ? 'today' : ''].join(' ');
-      cells += `<div class="${cls}" onclick="selectCalDate('${ds}')"><span class="cal-day">${d}</span>${cnt > 0 ? `<span class="cal-count">${cnt}건</span>` : ''}</div>`;
-    }
-    document.getElementById('calGrid').innerHTML = cells;
-
     const sessDiv = document.getElementById('calSessions');
-    sessDiv.innerHTML = !data.sessions.length
-      ? '<div class="empty-state">이 날짜에는 기록된 게임 파티(5분 초과)가 없습니다.</div>'
-      : data.sessions.map(s => `
-        <div class="session-card">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
-            <strong>🔊 ${esc(s.channel_name)}</strong>
-            ${s.is_active ? `<span class="badge badge-green">LIVE 진행 중 (${s.duration_min}분)</span>` : `<span class="badge badge-blue">${s.duration_min}분</span>`}
-          </div>
-          <div style="font-size:0.82rem; color:var(--text-sub); margin-bottom:8px;">
-            ${esc(s.category_name)} · 방장: <strong>${esc(s.creator_nick)}</strong> · ${esc(s.start_time)} ~ ${esc(s.end_time)}
-            ${s.status_message ? `<br>💬 ${esc(s.status_message)}` : ''}
-          </div>
-          <div style="display:flex; flex-wrap:wrap; gap:6px;">${s.participants.map(p => `<span class="badge">${esc(p)}</span>`).join('')}</div>
-        </div>
-      `).join('');
+    if (sessDiv) sessDiv.innerHTML = '<div class="empty-state">파티 기록을 불러오는 중...</div>';
+    try {
+      const params = new URLSearchParams({ year: calYear, month: calMonth });
+      if (calSelectedDate) params.set('date', calSelectedDate);
+      const res = await fetch('/api/calendar?' + params.toString());
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      calYear = data.year; calMonth = data.month; calSelectedDate = data.selected_date;
+      document.getElementById('calTitle').textContent = `${data.year}년 ${data.month}월`;
+      const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+      document.getElementById('calSelectedTitle').textContent = `📅 ${data.selected_date} 파티 기록 (${sessions.length}건)`;
+
+      let cells = '';
+      for (let i = 0; i < data.first_weekday_sun0; i++) cells += '<div class="cal-cell empty"></div>';
+      for (let d = 1; d <= data.days_in_month; d++) {
+        const ds = `${data.year}-${String(data.month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        const cnt = (data.date_counts && data.date_counts[ds]) || 0;
+        const cls = ['cal-cell', ds === data.selected_date ? 'selected' : '', ds === data.today_str ? 'today' : ''].join(' ');
+        cells += `<div class="${cls}" onclick="selectCalDate('${ds}')"><span class="cal-day">${d}</span>${cnt > 0 ? `<span class="cal-count">${cnt}건</span>` : ''}</div>`;
+      }
+      document.getElementById('calGrid').innerHTML = cells;
+
+      sessDiv.innerHTML = !sessions.length
+        ? '<div class="empty-state">이 날짜에는 기록된 게임 파티(5분 초과)가 없습니다.</div>'
+        : sessions.map(s => {
+            const plist = Array.isArray(s.participants)
+              ? s.participants
+              : (s.participants && typeof s.participants === 'object' ? Object.values(s.participants) : []);
+            return `
+              <div class="session-card">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+                  <strong>🔊 ${esc(s.channel_name)}</strong>
+                  ${s.is_active ? `<span class="badge badge-green">LIVE 진행 중 (${s.duration_min}분)</span>` : `<span class="badge badge-blue">${s.duration_min}분</span>`}
+                </div>
+                <div style="font-size:0.82rem; color:var(--text-sub); margin-bottom:8px;">
+                  ${esc(s.category_name)} · 방장: <strong>${esc(s.creator_nick)}</strong> · ${esc(s.start_time)} ~ ${esc(s.end_time)}
+                  ${s.status_message && s.status_message !== '설정된 상태메시지 없음' ? `<br>💬 ${esc(s.status_message)}` : ''}
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:6px;">${plist.map(p => `<span class="badge">${esc(p)}</span>`).join('')}</div>
+              </div>
+            `;
+          }).join('');
+    } catch (err) {
+      console.error('loadCalendar error:', err);
+      if (sessDiv) sessDiv.innerHTML = '<div class="empty-state">파티 기록을 불러오는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.</div>';
+    }
   }
 
   // 5. Analytics Charts
