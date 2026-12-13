@@ -239,6 +239,23 @@ def init_db():
     except Exception:
         pass
 
+    cursor.execute(f"""
+    CREATE TABLE IF NOT EXISTS voice_session_events (
+        id {id_col_type},
+        session_id INTEGER,
+        event_type TEXT,
+        event_time TEXT,
+        user_id {user_id_type},
+        user_nick TEXT,
+        detail TEXT,
+        created_at TEXT
+    )
+    """)
+    try:
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_vse_session_id ON voice_session_events (session_id);")
+    except Exception:
+        pass
+
 #     cursor.execute(f"""
 #     CREATE TABLE IF NOT EXISTS lotto_tickets (
 #         id {"SERIAL" if DATABASE_URL else "INTEGER PRIMARY KEY AUTOINCREMENT"},
@@ -6703,17 +6720,49 @@ active_game_sessions = {}  # channel_id -> session info
 latest_voice_channel_status = {}  # channel_id -> 최근 유효 상태메시지 캐시
 
 def is_placeholder_party_title(text: str) -> bool:
-    """기본 안내 문구('어떤 게임 하시나요?', '파티 하자' 등)인지 판별합니다."""
-    norm = re.sub(r'[\s\?？!！·・|:\-/]+', '', (text or '').strip())
-    if not norm:
+    """기본 안내 문구('어떤 게임 하시나요?', '파티 하자', '게임 하자', '~님의 파티' 등)인지 판별합니다."""
+    alnum = re.sub(r'[^0-9a-zA-Z가-힣]', '', (text or '').strip()).lower()
+    if not alnum:
         return True
-    if '어떤게임하시나요' in norm or '파티하자' in norm or '게임하자' in norm:
+    if alnum in ('어떤게임하시나요', '파티하자', '게임하자', '상태메시지없음', '설정된상태메시지없음'):
         return True
-    if norm.endswith('님의파티') or norm.endswith('의파티'):
-        return True
-    if norm in ('상태메시지없음', '설정된상태메시지없음'):
+    if alnum.endswith('님의파티') or alnum.endswith('의파티'):
         return True
     return False
+
+def add_session_event_log(session_id: int, event_type: str, user_id: int = 0, user_nick: str = "", detail: str = "", event_time: str = None, cursor=None):
+    """게임 파티 세션의 타임라인 이벤트(CREATE/JOIN/LEAVE/TITLE/CLOSE)를 기록합니다."""
+    if not session_id:
+        return
+    own_conn = None
+    try:
+        now_kst = get_kst_now()
+        ev_time = event_time or now_kst.strftime("%H:%M:%S")
+        created_at = now_kst.strftime("%Y-%m-%d %H:%M:%S")
+        if cursor is None:
+            own_conn = get_db_connection()
+            cursor = own_conn.cursor()
+        if DATABASE_URL:
+            cursor.execute("""
+                INSERT INTO voice_session_events (session_id, event_type, event_time, user_id, user_nick, detail, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """, (session_id, event_type, ev_time, int(user_id or 0), user_nick or "", detail or "", created_at))
+        else:
+            cursor.execute("""
+                INSERT INTO voice_session_events (session_id, event_type, event_time, user_id, user_nick, detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (session_id, event_type, ev_time, int(user_id or 0), user_nick or "", detail or "", created_at))
+        if own_conn is not None:
+            own_conn.commit()
+            cursor.close()
+            own_conn.close()
+    except Exception as e:
+        print(f"⚠️ [세션 타임라인 기록 오류] {e}")
+        if own_conn is not None:
+            try:
+                own_conn.close()
+            except Exception:
+                pass
 
 def start_game_session(channel: discord.VoiceChannel, creator: discord.Member = None, category: discord.CategoryChannel = None):
     """새로운 음성 채널이 생성될 때 게임 파티(세션)를 시작합니다."""
@@ -6754,6 +6803,18 @@ def start_game_session(channel: discord.VoiceChannel, creator: discord.Member = 
             """, (session_date, channel.id, channel.name, category_name, creator_id, creator_nick, status_message, start_time, "진행 중", 0, participants_json, 1, created_at))
             session_id = cursor.lastrowid
             
+        add_session_event_log(
+            session_id, "CREATE", creator_id, creator_nick,
+            f"방 개설 및 입장 (방장: {creator_nick})", event_time=start_time, cursor=cursor
+        )
+        if not is_placeholder_party_title(status_message):
+            add_session_event_log(
+                session_id, "TITLE", 0, "", f"게임 제목 설정: {status_message}", event_time=start_time, cursor=cursor
+            )
+        elif not is_placeholder_party_title(channel.name):
+            add_session_event_log(
+                session_id, "TITLE", 0, "", f"방 제목: {channel.name}", event_time=start_time, cursor=cursor
+            )
         conn.commit()
         cursor.close()
         conn.close()
@@ -6768,7 +6829,8 @@ def start_game_session(channel: discord.VoiceChannel, creator: discord.Member = 
             "start_dt": now_kst,
             "start_time": start_time,
             "session_date": session_date,
-            "participants": participants
+            "participants": participants,
+            "member_join_times": {str(creator_id): now_kst} if creator else {}
         }
         print(f"🎮 [게임 세션 시작] #{channel.name} (방장: {creator_nick}, 세션ID: {session_id})")
     except Exception as e:
@@ -6781,8 +6843,10 @@ def add_session_participant(channel_id: int, member: discord.Member):
             return
         nick = member.display_name
         sess = active_game_sessions.get(channel_id)
+        now_kst = get_kst_now()
         if sess:
             sess["participants"][str(member.id)] = nick
+            sess.setdefault("member_join_times", {})[str(member.id)] = now_kst
             participants_json = json.dumps(sess["participants"], ensure_ascii=False)
             session_id = sess["session_id"]
             
@@ -6792,6 +6856,7 @@ def add_session_participant(channel_id: int, member: discord.Member):
                 cursor.execute("UPDATE voice_game_sessions SET participants = %s WHERE session_id = %s", (participants_json, session_id))
             else:
                 cursor.execute("UPDATE voice_game_sessions SET participants = ? WHERE session_id = ?", (participants_json, session_id))
+            add_session_event_log(session_id, "JOIN", member.id, nick, "게임방 입장", event_time=now_kst.strftime("%H:%M:%S"), cursor=cursor)
             conn.commit()
             cursor.close()
             conn.close()
@@ -6815,11 +6880,45 @@ def add_session_participant(channel_id: int, member: discord.Member):
                     cursor.execute("UPDATE voice_game_sessions SET participants = %s WHERE session_id = %s", (new_p_json, sid))
                 else:
                     cursor.execute("UPDATE voice_game_sessions SET participants = ? WHERE session_id = ?", (new_p_json, sid))
+                add_session_event_log(sid, "JOIN", member.id, nick, "게임방 입장", event_time=now_kst.strftime("%H:%M:%S"), cursor=cursor)
                 conn.commit()
             cursor.close()
             conn.close()
     except Exception as e:
         print(f"❌ [게임 세션 참여자 추가 오류] {e}")
+
+def record_session_member_leave(channel_id: int, member: discord.Member):
+    """음성 채널에서 멤버가 퇴장할 때 세션 타임라인에 퇴장 시각 및 참여 시간을 기록합니다."""
+    try:
+        if member.bot:
+            return
+        now_kst = get_kst_now()
+        nick = member.display_name
+        sess = active_game_sessions.get(channel_id)
+        session_id = None
+        detail = "게임방 퇴장"
+        if sess:
+            session_id = sess["session_id"]
+            join_dt = sess.get("member_join_times", {}).pop(str(member.id), None)
+            if join_dt:
+                stay_min = max(1, int((now_kst - join_dt).total_seconds() // 60))
+                detail = f"게임방 퇴장 (약 {stay_min}분 참여)"
+        else:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            if DATABASE_URL:
+                cursor.execute("SELECT session_id FROM voice_game_sessions WHERE channel_id = %s AND is_active = 1 ORDER BY session_id DESC LIMIT 1", (channel_id,))
+            else:
+                cursor.execute("SELECT session_id FROM voice_game_sessions WHERE channel_id = ? AND is_active = 1 ORDER BY session_id DESC LIMIT 1", (channel_id,))
+            row = cursor.fetchone()
+            if row:
+                session_id = row[0]
+            cursor.close()
+            conn.close()
+        if session_id:
+            add_session_event_log(session_id, "LEAVE", member.id, nick, detail, event_time=now_kst.strftime("%H:%M:%S"))
+    except Exception as e:
+        print(f"⚠️ [게임 세션 퇴장 기록 오류] {e}")
 
 def update_session_status(channel_id: int, new_status: str):
     """음성 채널의 상태메시지(게임명/내용)를 세션에 업데이트합니다. 빈 값/기본 안내문구로는 기존 제목을 덮어쓰지 않습니다."""
@@ -6833,17 +6932,29 @@ def update_session_status(channel_id: int, new_status: str):
         conn = get_db_connection()
         cursor = conn.cursor()
         if sess:
+            prev_st = sess.get("status_message", "")
             sess["status_message"] = clean_new
             session_id = sess["session_id"]
             if DATABASE_URL:
                 cursor.execute("UPDATE voice_game_sessions SET status_message = %s WHERE session_id = %s", (clean_new, session_id))
             else:
                 cursor.execute("UPDATE voice_game_sessions SET status_message = ? WHERE session_id = ?", (clean_new, session_id))
+            if prev_st != clean_new:
+                add_session_event_log(session_id, "TITLE", 0, "", f"게임 제목 변경: {clean_new}", cursor=cursor)
         else:
             if DATABASE_URL:
-                cursor.execute("UPDATE voice_game_sessions SET status_message = %s WHERE channel_id = %s AND is_active = 1", (clean_new, channel_id))
+                cursor.execute("SELECT session_id, status_message FROM voice_game_sessions WHERE channel_id = %s AND is_active = 1 ORDER BY session_id DESC LIMIT 1", (channel_id,))
             else:
-                cursor.execute("UPDATE voice_game_sessions SET status_message = ? WHERE channel_id = ? AND is_active = 1", (clean_new, channel_id))
+                cursor.execute("SELECT session_id, status_message FROM voice_game_sessions WHERE channel_id = ? AND is_active = 1 ORDER BY session_id DESC LIMIT 1", (channel_id,))
+            row = cursor.fetchone()
+            if row:
+                sid, prev_st = row
+                if DATABASE_URL:
+                    cursor.execute("UPDATE voice_game_sessions SET status_message = %s WHERE session_id = %s", (clean_new, sid))
+                else:
+                    cursor.execute("UPDATE voice_game_sessions SET status_message = ? WHERE session_id = ?", (clean_new, sid))
+                if prev_st != clean_new:
+                    add_session_event_log(sid, "TITLE", 0, "", f"게임 제목 변경: {clean_new}", cursor=cursor)
         conn.commit()
         cursor.close()
         conn.close()
@@ -6861,17 +6972,29 @@ def update_session_channel_name(channel_id: int, new_name: str):
         conn = get_db_connection()
         cursor = conn.cursor()
         if sess:
+            prev_cn = sess.get("channel_name", "")
             sess["channel_name"] = clean_name
             session_id = sess["session_id"]
             if DATABASE_URL:
                 cursor.execute("UPDATE voice_game_sessions SET channel_name = %s WHERE session_id = %s", (clean_name, session_id))
             else:
                 cursor.execute("UPDATE voice_game_sessions SET channel_name = ? WHERE session_id = ?", (clean_name, session_id))
+            if prev_cn != clean_name:
+                add_session_event_log(session_id, "TITLE", 0, "", f"방 제목 변경: {clean_name}", cursor=cursor)
         else:
             if DATABASE_URL:
-                cursor.execute("UPDATE voice_game_sessions SET channel_name = %s WHERE channel_id = %s AND is_active = 1", (clean_name, channel_id))
+                cursor.execute("SELECT session_id, channel_name FROM voice_game_sessions WHERE channel_id = %s AND is_active = 1 ORDER BY session_id DESC LIMIT 1", (channel_id,))
             else:
-                cursor.execute("UPDATE voice_game_sessions SET channel_name = ? WHERE channel_id = ? AND is_active = 1", (clean_name, channel_id))
+                cursor.execute("SELECT session_id, channel_name FROM voice_game_sessions WHERE channel_id = ? AND is_active = 1 ORDER BY session_id DESC LIMIT 1", (channel_id,))
+            row = cursor.fetchone()
+            if row:
+                sid, prev_cn = row
+                if DATABASE_URL:
+                    cursor.execute("UPDATE voice_game_sessions SET channel_name = %s WHERE session_id = %s", (clean_name, sid))
+                else:
+                    cursor.execute("UPDATE voice_game_sessions SET channel_name = ? WHERE session_id = ?", (clean_name, sid))
+                if prev_cn != clean_name:
+                    add_session_event_log(sid, "TITLE", 0, "", f"방 제목 변경: {clean_name}", cursor=cursor)
         conn.commit()
         cursor.close()
         conn.close()
@@ -6879,7 +7002,7 @@ def update_session_channel_name(channel_id: int, new_name: str):
     except Exception as e:
         print(f"❌ [게임 세션 방 제목 업데이트 오류] {e}")
 
-def end_game_session(channel_id: int):
+def end_game_session(channel_id: int, close_reason: str = "모든 인원 퇴장으로 방 종료"):
     """음성 채널이 비어 삭제될 때 세션을 종료하고 총 플레이 시간을 계산합니다. 5분 이하는 기록하지 않고 삭제합니다."""
     try:
         now_kst = get_kst_now()
@@ -6898,8 +7021,10 @@ def end_game_session(channel_id: int):
             # 플레이 시간이 5분 이하(300초 이하)인 경우 기록하지 않고 삭제
             if duration_sec <= 300:
                 if DATABASE_URL:
+                    cursor.execute("DELETE FROM voice_session_events WHERE session_id = %s", (session_id,))
                     cursor.execute("DELETE FROM voice_game_sessions WHERE session_id = %s", (session_id,))
                 else:
+                    cursor.execute("DELETE FROM voice_session_events WHERE session_id = ?", (session_id,))
                     cursor.execute("DELETE FROM voice_game_sessions WHERE session_id = ?", (session_id,))
                 print(f"🗑️ [게임 세션 기록 제외] #{sess['channel_name']} (플레이 시간: {duration_sec}초 / 5분 이하로 삭제)")
             else:
@@ -6912,6 +7037,7 @@ def end_game_session(channel_id: int):
                     cursor.execute("UPDATE voice_game_sessions SET channel_name = %s, end_time = %s, duration_min = %s, is_active = 0 WHERE session_id = %s", (final_ch_name, end_time, duration_min, session_id))
                 else:
                     cursor.execute("UPDATE voice_game_sessions SET channel_name = ?, end_time = ?, duration_min = ?, is_active = 0 WHERE session_id = ?", (final_ch_name, end_time, duration_min, session_id))
+                add_session_event_log(session_id, "CLOSE", 0, "", f"{close_reason} (총 {duration_min}분 진행)", event_time=end_time, cursor=cursor)
                 print(f"🏁 [게임 세션 종료] #{sess['channel_name']} (플레이 시간: {duration_min}분)")
         else:
             if DATABASE_URL:
@@ -6935,8 +7061,10 @@ def end_game_session(channel_id: int):
                 # 플레이 시간이 5분 이하인 경우 삭제
                 if dur_sec <= 300 or dur_min <= 5:
                     if DATABASE_URL:
+                        cursor.execute("DELETE FROM voice_session_events WHERE session_id = %s", (sid,))
                         cursor.execute("DELETE FROM voice_game_sessions WHERE session_id = %s", (sid,))
                     else:
+                        cursor.execute("DELETE FROM voice_session_events WHERE session_id = ?", (sid,))
                         cursor.execute("DELETE FROM voice_game_sessions WHERE session_id = ?", (sid,))
                     print(f"🗑️ [게임 세션 복구 기록 제외] 세션ID {sid} (플레이 시간 5분 이하로 삭제)")
                 else:
@@ -6944,6 +7072,7 @@ def end_game_session(channel_id: int):
                         cursor.execute("UPDATE voice_game_sessions SET end_time = %s, duration_min = %s, is_active = 0 WHERE session_id = %s", (end_time, dur_min, sid))
                     else:
                         cursor.execute("UPDATE voice_game_sessions SET end_time = ?, duration_min = ?, is_active = 0 WHERE session_id = ?", (end_time, dur_min, sid))
+                    add_session_event_log(sid, "CLOSE", 0, "", f"{close_reason} (총 {dur_min}분 진행)", event_time=end_time, cursor=cursor)
                     print(f"🏁 [게임 세션 복구 종료] 세션ID {sid} (플레이 시간: {dur_min}분)")
                 
         conn.commit()
@@ -6957,13 +7086,13 @@ def sync_active_game_sessions():
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT session_id, channel_id, start_time, session_date FROM voice_game_sessions WHERE is_active = 1")
+        cursor.execute("SELECT session_id, channel_id, channel_name, category_name, creator_nick, status_message, start_time, session_date, participants FROM voice_game_sessions WHERE is_active = 1")
         active_rows = cursor.fetchall()
         now_kst = get_kst_now()
         end_time = now_kst.strftime("%H:%M:%S")
 
         for row in active_rows:
-            sid, ch_id, stime_str, sdate_str = row
+            sid, ch_id, ch_name, cat_name, cr_nick, st_msg, stime_str, sdate_str, p_json = row
             channel = bot.get_channel(ch_id)
             # 채널이 디스코드 상에서 삭제되었거나, 음성 채널에 아무도 없는 경우 즉시 세션 종료/삭제
             if channel is None or (hasattr(channel, 'members') and len(channel.members) == 0):
@@ -6981,8 +7110,10 @@ def sync_active_game_sessions():
                 # 플레이 시간이 5분 이하인 경우 삭제
                 if dur_sec <= 300 or dur_min <= 5:
                     if DATABASE_URL:
+                        cursor.execute("DELETE FROM voice_session_events WHERE session_id = %s", (sid,))
                         cursor.execute("DELETE FROM voice_game_sessions WHERE session_id = %s", (sid,))
                     else:
+                        cursor.execute("DELETE FROM voice_session_events WHERE session_id = ?", (sid,))
                         cursor.execute("DELETE FROM voice_game_sessions WHERE session_id = ?", (sid,))
                     active_game_sessions.pop(ch_id, None)
                     print(f"🧹 [유령 세션 정리] 세션ID {sid} (5분 이하로 삭제)")
@@ -6991,8 +7122,40 @@ def sync_active_game_sessions():
                         cursor.execute("UPDATE voice_game_sessions SET end_time = %s, duration_min = %s, is_active = 0 WHERE session_id = %s", (end_time, dur_min, sid))
                     else:
                         cursor.execute("UPDATE voice_game_sessions SET end_time = ?, duration_min = ?, is_active = 0 WHERE session_id = ?", (end_time, dur_min, sid))
+                    add_session_event_log(sid, "CLOSE", 0, "", f"방 비어있음/삭제 확인으로 자동 종료 (총 {dur_min}분 진행)", event_time=end_time, cursor=cursor)
                     active_game_sessions.pop(ch_id, None)
                     print(f"🧹 [유령 세션 자동 종료] 세션ID {sid} (채널 {ch_id} 부재/비어있음, {dur_min}분 기록)")
+            else:
+                # 채널이 살아 있으면 실시간 방 제목 동기화 + 봇 재시작 후 메모리 복원
+                eff_ch_name = ch_name or ""
+                if channel.name and not is_placeholder_party_title(channel.name) and channel.name != eff_ch_name:
+                    eff_ch_name = channel.name
+                    if DATABASE_URL:
+                        cursor.execute("UPDATE voice_game_sessions SET channel_name = %s WHERE session_id = %s", (eff_ch_name, sid))
+                    else:
+                        cursor.execute("UPDATE voice_game_sessions SET channel_name = ? WHERE session_id = ?", (eff_ch_name, sid))
+                if ch_id not in active_game_sessions:
+                    try:
+                        st_dt = datetime.datetime.strptime(f"{sdate_str} {stime_str}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone(datetime.timedelta(hours=9)))
+                    except Exception:
+                        st_dt = now_kst
+                    try:
+                        parts_dict = json.loads(p_json) if p_json else {}
+                    except Exception:
+                        parts_dict = {}
+                    active_game_sessions[ch_id] = {
+                        "session_id": sid,
+                        "channel_id": ch_id,
+                        "channel_name": eff_ch_name,
+                        "category_name": cat_name or "",
+                        "creator_nick": cr_nick or "",
+                        "status_message": st_msg or "설정된 상태메시지 없음",
+                        "start_dt": st_dt,
+                        "start_time": stime_str,
+                        "session_date": sdate_str,
+                        "participants": parts_dict,
+                        "member_join_times": {}
+                    }
         conn.commit()
         cursor.close()
         conn.close()
@@ -7021,14 +7184,29 @@ async def on_socket_raw_receive(msg):
     if not isinstance(msg, str):
         return
     try:
-        if "VOICE_CHANNEL_STATUS_UPDATE" in msg:
+        if "VOICE_CHANNEL_STATUS_UPDATE" in msg or "CHANNEL_UPDATE" in msg or "GUILD_CREATE" in msg:
             payload = json.loads(msg)
-            if payload.get("t") == "VOICE_CHANNEL_STATUS_UPDATE":
-                d = payload.get("d", {})
+            ev_t = payload.get("t")
+            d = payload.get("d") or {}
+            if ev_t == "VOICE_CHANNEL_STATUS_UPDATE":
                 channel_id = int(d.get("id"))
                 new_status = d.get("status")
                 guild_id = d.get("guild_id")
                 asyncio.create_task(handle_voice_status_update(channel_id, new_status, guild_id))
+            elif ev_t == "CHANNEL_UPDATE" and d.get("type") == 2:
+                ch_id = int(d.get("id"))
+                ch_name = d.get("name")
+                ch_status = d.get("status")
+                if ch_name and not any(kw in "".join(str(ch_name).split()) for kw in EXCLUDED_VOICE_CHANNEL_KEYWORDS):
+                    update_session_channel_name(ch_id, ch_name)
+                if ch_status:
+                    asyncio.create_task(handle_voice_status_update(ch_id, ch_status, d.get("guild_id")))
+            elif ev_t == "GUILD_CREATE":
+                for ch in (d.get("channels") or []):
+                    if ch.get("type") == 2 and ch.get("status"):
+                        st_val = str(ch.get("status")).strip()
+                        if st_val and not is_placeholder_party_title(st_val):
+                            latest_voice_channel_status[int(ch["id"])] = st_val
     except Exception:
         pass
 
@@ -7054,7 +7232,7 @@ async def on_guild_channel_create(channel):
                     break
         except Exception:
             pass
-    if creator and not creator.bot:
+    if creator and not creator.bot and channel.id not in active_game_sessions and not is_excluded_voice_channel(channel):
         start_game_session(channel, creator, channel.category)
         await log_voice_channel_created(channel, creator, channel.category)
 
@@ -7723,12 +7901,14 @@ async def on_voice_state_update(member, before, after):
 
             await log_voice_channel_join(member, after.channel, before.channel)
 
-    # 2. 음성 채널 퇴장 / 이동 시 세션 종료 및 빈 팀 임시 채널만 삭제
+    # 2. 음성 채널 퇴장 / 이동 시 퇴장 타임라인 기록, 세션 종료 및 빈 팀 임시 채널만 삭제
     if before.channel and before.channel != after.channel:
+        if not member.bot:
+            record_session_member_leave(before.channel.id, member)
         # 채널에 남은 멤버가 0명인 경우
         if len(before.channel.members) == 0:
             # 게임 파티 세션 종료 처리 (플레이 시간 5분 이하 자동 제외)
-            end_game_session(before.channel.id)
+            end_game_session(before.channel.id, close_reason="모든 인원 퇴장으로 방 종료")
 
             # 팀 나누기 전용 카테고리(1532692129569046559)의 임시 채널만 빈 방일 때 삭제
             team_category_id = 1532692129569046559
@@ -7768,7 +7948,7 @@ async def on_guild_channel_update(before, after):
                 duration = int(now_ts - join_time)
                 if duration > 0:
                     add_voice_time(member.id, get_current_date(), duration)
-        end_game_session(after.id)
+        end_game_session(after.id, close_reason="활동 제외(각할모) 전환으로 종료")
         print(f"🔇 [활동 제외 채널 전환] #{after.name} ({after.id}) - 활동 집계 중단")
     elif was_excluded and not is_excluded:
         # '각할모' 방 -> 일반 방으로 이름 변경: 지금부터 활동 집계 시작
@@ -7782,7 +7962,7 @@ async def on_guild_channel_update(before, after):
 async def on_guild_channel_delete(channel):
     """음성 채널이 디스코드 상에서 삭제되면 해당 채널의 게임 세션을 즉시 종료합니다."""
     if isinstance(channel, discord.VoiceChannel):
-        end_game_session(channel.id)
+        end_game_session(channel.id, close_reason="음성 채널 삭제로 방 사라짐")
         print(f"🗑️ [음성 채널 삭제 감지] #{channel.name} ({channel.id}) 세션 종료 처리")
 
 

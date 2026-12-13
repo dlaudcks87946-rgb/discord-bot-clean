@@ -637,8 +637,48 @@ def register_dashboard_routes(app, ctx: dict):
         })
 
     # =========================
-    # 파티 캘린더 API
+    # 파티 캘린더 API (+ 세션 상세 타임라인 조회)
     # =========================
+    def _is_placeholder_title(txt: str) -> bool:
+        alnum = re.sub(r'[^0-9a-zA-Z가-힣]', '', (txt or '').strip()).lower()
+        if not alnum:
+            return True
+        if alnum in ("어떤게임하시나요", "파티하자", "게임하자", "상태메시지없음", "설정된상태메시지없음"):
+            return True
+        if alnum.endswith("님의파티") or alnum.endswith("의파티"):
+            return True
+        return False
+
+    def _resolve_party_display(ch_name: str, cat_name: str, status_msg: str):
+        clean_status = (status_msg or "").strip()
+        if _is_placeholder_title(clean_status):
+            clean_status = ""
+
+        clean_ch = (ch_name or "").strip()
+        if _is_placeholder_title(clean_ch):
+            suffix = re.sub(r'^.*?(?:어떤\s*게임\s*하시나요|파티\s*하자|게임\s*하자)\??[\s\|·・:\-/]*', '', clean_ch).strip()
+            clean_ch = suffix if (suffix and not _is_placeholder_title(suffix)) else ""
+
+        clean_cat = (cat_name or "").strip()
+        if _is_placeholder_title(clean_cat):
+            clean_cat = ""
+
+        if clean_status:
+            display_title = clean_status
+            display_status = ""
+        elif clean_ch:
+            display_title = clean_ch
+            display_status = ""
+        elif clean_cat:
+            display_title = clean_cat
+            display_status = ""
+        else:
+            display_title = ""
+            display_status = ""
+
+        display_cat = clean_cat if (clean_cat and clean_cat != display_title) else ""
+        return display_title, display_cat, display_status
+
     @app.route("/api/calendar", methods=["GET"])
     def api_calendar():
         guild = get_primary_guild()
@@ -687,47 +727,7 @@ def register_dashboard_routes(app, ctx: dict):
                 is_act = bool(s[9] == 1)
 
             participants = [item["name"] for item in _parse_session_participants(p_raw, guild)]
-
-            def _is_placeholder_title(txt: str) -> bool:
-                norm = re.sub(r'[\s\?？!！·・|:\-/]+', '', (txt or '').strip())
-                if not norm:
-                    return True
-                if "어떤게임하시나요" in norm or "파티하자" in norm or "게임하자" in norm:
-                    return True
-                if norm.endswith("님의파티") or norm.endswith("의파티"):
-                    return True
-                if norm in ("상태메시지없음", "설정된상태메시지없음"):
-                    return True
-                return False
-
-            clean_status = status_msg.strip()
-            if _is_placeholder_title(clean_status):
-                clean_status = ""
-
-            clean_ch = ch_name.strip()
-            if _is_placeholder_title(clean_ch):
-                suffix = re.sub(r'^.*?(?:어떤\s*게임\s*하시나요|파티\s*하자|게임\s*하자)\??[\s\|·・:\-/]*', '', clean_ch).strip()
-                clean_ch = suffix if (suffix and not _is_placeholder_title(suffix)) else ""
-
-            clean_cat = cat_name.strip()
-            if _is_placeholder_title(clean_cat):
-                clean_cat = ""
-
-            # 게임 이름만 깔끔하게 메인 제목으로 표시 (상태메시지 > 채널명 > 카테고리명 순, 없으면 빈 값)
-            if clean_status:
-                display_title = clean_status
-                display_status = ""
-            elif clean_ch:
-                display_title = clean_ch
-                display_status = ""
-            elif clean_cat:
-                display_title = clean_cat
-                display_status = ""
-            else:
-                display_title = ""
-                display_status = ""
-
-            display_cat = clean_cat if (clean_cat and clean_cat != display_title) else ""
+            display_title, display_cat, display_status = _resolve_party_display(ch_name, cat_name, status_msg)
 
             if is_act and dur_min == 0 and start_t:
                 try:
@@ -764,6 +764,102 @@ def register_dashboard_routes(app, ctx: dict):
             "date_counts": date_counts,
             "sessions": sessions_out,
         })
+
+    @app.route("/api/calendar/session/<int:session_id>", methods=["GET"])
+    def api_calendar_session_detail(session_id: int):
+        guild = get_primary_guild()
+        now_kst = ctx["get_kst_now"]()
+        try:
+            conn = ctx["get_db_connection"]()
+            cursor = conn.cursor()
+            p = db_placeholder()
+            cursor.execute(
+                f"SELECT session_id, session_date, channel_id, channel_name, category_name, creator_id, creator_nick, status_message, start_time, end_time, duration_min, participants, is_active FROM voice_game_sessions WHERE session_id = {p}",
+                (session_id,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                cursor.close()
+                conn.close()
+                return jsonify({"error": "해당 파티 기록을 찾을 수 없습니다."}), 404
+
+            sid, s_date, ch_id, ch_name, cat_name, cr_id, cr_nick, status_msg, start_t, end_t, dur_min, p_raw, is_act_int = row
+            is_act = bool(is_act_int == 1)
+            dur_min = int(dur_min or 0)
+            if is_act and dur_min == 0 and start_t and s_date:
+                try:
+                    st_dt = datetime.datetime.strptime(f"{s_date} {start_t}", "%Y-%m-%d %H:%M:%S")
+                    st_dt = st_dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=9)))
+                    dur_min = max(0, int((now_kst - st_dt).total_seconds() // 60))
+                except Exception:
+                    pass
+
+            events = []
+            try:
+                cursor.execute(
+                    f"SELECT event_type, event_time, user_id, user_nick, detail FROM voice_session_events WHERE session_id = {p} ORDER BY id ASC",
+                    (session_id,),
+                )
+                ev_rows = cursor.fetchall()
+                for ev_type, ev_time, ev_uid, ev_nick, ev_detail in ev_rows:
+                    resolved_nick = ev_nick or ""
+                    uid_str = str(ev_uid) if ev_uid else ""
+                    if guild and uid_str.isdigit() and int(uid_str) > 0:
+                        m = guild.get_member(int(uid_str))
+                        if m:
+                            resolved_nick = m.display_name
+                    events.append({
+                        "event_type": ev_type or "",
+                        "time": str(ev_time or "")[:8],
+                        "user_id": uid_str if (uid_str.isdigit() and int(uid_str) > 0) else "",
+                        "user_nick": resolved_nick,
+                        "detail": ev_detail or "",
+                    })
+            except Exception:
+                events = []
+
+            cursor.close()
+            conn.close()
+
+            display_title, display_cat, display_status = _resolve_party_display(ch_name or "", cat_name or "", status_msg or "")
+            participants_parsed = _parse_session_participants(p_raw, guild)
+            cr_info = _resolve_member_info(guild, int(cr_id), fallback_nick=cr_nick or "") if (cr_id and str(cr_id).isdigit() and int(cr_id) > 0) else {
+                "user_id": "",
+                "display_name": cr_nick or "알수없음",
+                "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png",
+            }
+
+            close_event = None
+            for ev in reversed(events):
+                if ev["event_type"] == "CLOSE":
+                    close_event = ev
+                    break
+
+            close_time = close_event["time"] if close_event else ("" if is_act else str(end_t or ""))
+            close_detail = close_event["detail"] if close_event else ("현재 진행 중 (LIVE)" if is_act else f"방 종료 ({dur_min}분 진행)")
+
+            return jsonify({
+                "session_id": sid,
+                "session_date": s_date or "",
+                "title": display_title,
+                "raw_channel_name": ch_name or "",
+                "category_name": display_cat,
+                "status_message": display_status,
+                "creator_id": cr_info["user_id"],
+                "creator_nick": cr_info["display_name"],
+                "creator_avatar": cr_info["avatar_url"],
+                "start_time": str(start_t or "")[:8],
+                "end_time": "진행 중" if is_act else str(end_t or "")[:8],
+                "duration_min": dur_min,
+                "is_active": is_act,
+                "participants": [{"user_id": x["user_id"], "name": x["name"]} for x in participants_parsed],
+                "close_time": close_time,
+                "close_detail": close_detail,
+                "timeline": events,
+                "has_detailed_events": len(events) > 0,
+            })
+        except Exception as e:
+            return jsonify({"error": f"세션 상세 조회 오류: {e}"}), 500
 
     # =========================
     # 서버 활동 통계 차트 API
@@ -1862,6 +1958,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .guide-item li strong { color: var(--text-main); }
   code.cmd { background: rgba(88, 101, 242, 0.2); color: #c7d2fe; padding: 2px 6px; border-radius: 6px; font-size: 0.8rem; }
 
+  /* Clickable Session Card & Detail Timeline */
+  .session-card.clickable { cursor: pointer; transition: transform 0.16s, border-color 0.16s, background 0.16s; }
+  .session-card.clickable:hover { border-color: rgba(124, 140, 255, 0.55); background: rgba(88, 101, 242, 0.08); transform: translateY(-2px); }
+  .timeline-list { display: flex; flex-direction: column; gap: 0; position: relative; padding-left: 20px; margin-top: 6px; }
+  .timeline-list::before { content: ''; position: absolute; left: 7px; top: 8px; bottom: 8px; width: 2px; background: rgba(255,255,255,0.12); }
+  .timeline-item { position: relative; padding: 8px 0 10px 10px; display: flex; align-items: flex-start; gap: 10px; font-size: 0.85rem; }
+  .timeline-dot { position: absolute; left: -17px; top: 13px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid #141b2d; }
+  .timeline-dot.ev-create { background: #f2a900; }
+  .timeline-dot.ev-join { background: #23a559; }
+  .timeline-dot.ev-leave { background: #da373c; }
+  .timeline-dot.ev-title { background: #5865f2; }
+  .timeline-dot.ev-close { background: #94a3b8; }
+  .timeline-time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; color: #94a3b8; min-width: 62px; padding-top: 1px; }
+  .timeline-body { flex: 1; line-height: 1.45; }
+
   .toast {
     position: fixed; bottom: 24px; right: 24px; background: #1e293b; color: #fff;
     border: 1px solid rgba(10, 200, 185, 0.45); padding: 10px 16px; border-radius: 12px;
@@ -2300,6 +2411,49 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- 파티 세션 상세 기록 모달 -->
+<div id="sessionDetailModal" class="modal-backdrop" onclick="if(event.target===this) closeSessionModal()">
+  <div class="modal-card" style="max-width:580px;">
+    <div class="modal-top">
+      <div>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <h2 id="sdTitle" style="font-size:1.15rem;">🎮 파티 상세 기록</h2>
+          <span id="sdStatusBadge" class="badge badge-blue">-</span>
+        </div>
+        <div id="sdDateSub" style="font-size:0.8rem; color:var(--text-sub); margin-top:4px;">-</div>
+      </div>
+      <button class="btn btn-sm" onclick="closeSessionModal()">✕</button>
+    </div>
+
+    <div class="profile-stat-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));">
+      <div class="profile-stat">
+        <div class="lbl">👑 방장 (HOST)</div>
+        <div id="sdHost" class="val" style="display:flex; align-items:center; gap:8px; margin-top:6px; font-size:0.95rem;">-</div>
+      </div>
+      <div class="profile-stat">
+        <div class="lbl">🕒 진행 시간</div>
+        <div id="sdTimeRange" class="val" style="font-size:0.94rem;">-</div>
+        <div id="sdDuration" style="font-size:0.75rem; color:var(--text-sub); margin-top:2px;">-</div>
+      </div>
+      <div class="profile-stat">
+        <div class="lbl">🚪 방 사라진 시각</div>
+        <div id="sdCloseTime" class="val" style="font-size:0.94rem;">-</div>
+        <div id="sdCloseDetail" style="font-size:0.74rem; color:var(--text-sub); margin-top:2px;">-</div>
+      </div>
+    </div>
+
+    <div style="margin-bottom:16px;">
+      <div style="font-size:0.86rem; font-weight:700; margin-bottom:8px;">👥 참여 멤버 (<span id="sdPartCount">0</span>명)</div>
+      <div id="sdParticipants" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+    </div>
+
+    <div>
+      <div style="font-size:0.86rem; font-weight:700; margin-bottom:6px;">📜 입·퇴장 및 방 타임라인</div>
+      <div id="sdTimeline"></div>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast">완료!</div>
 
 <script>
@@ -2665,14 +2819,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             metaParts.push(`방장: <strong>${esc(s.creator_nick)}</strong>`);
             if (gameTitle) metaParts.push(`${esc(s.start_time)} ~ ${esc(s.end_time)}`);
             return `
-              <div class="session-card">
+              <div class="session-card clickable" onclick="openSessionModal(${Number(s.session_id)})">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
                   ${gameTitle ? `<strong>🎮 ${esc(gameTitle)}</strong>` : `<span style="font-size:0.85rem; color:var(--text-sub);">🕒 ${esc(s.start_time)} ~ ${esc(s.end_time)}</span>`}
                   ${s.is_active ? `<span class="badge badge-green">LIVE 진행 중 (${s.duration_min}분)</span>` : `<span class="badge badge-blue">${s.duration_min}분</span>`}
                 </div>
-                <div style="font-size:0.82rem; color:var(--text-sub); margin-bottom:8px;">
-                  ${metaParts.join(' · ')}
-                  ${s.status_message && s.status_message !== '설정된 상태메시지 없음' ? `<br>💬 ${esc(s.status_message)}` : ''}
+                <div style="font-size:0.82rem; color:var(--text-sub); margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span>
+                    ${metaParts.join(' · ')}
+                    ${s.status_message && s.status_message !== '설정된 상태메시지 없음' ? `<br>💬 ${esc(s.status_message)}` : ''}
+                  </span>
+                  <span style="font-size:0.75rem; color:#93c5fd;">상세 기록 보기 ›</span>
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:6px;">${plist.map(p => `<span class="badge">${esc(p)}</span>`).join('')}</div>
               </div>
@@ -2681,6 +2838,112 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     } catch (err) {
       console.error('loadCalendar error:', err);
       if (sessDiv) sessDiv.innerHTML = '<div class="empty-state">파티 기록을 불러오는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.</div>';
+    }
+  }
+
+  function closeSessionModal() {
+    document.getElementById('sessionDetailModal').classList.remove('open');
+  }
+
+  async function openSessionModal(sessionId) {
+    const modal = document.getElementById('sessionDetailModal');
+    modal.classList.add('open');
+    document.getElementById('sdTitle').textContent = '불러오는 중...';
+    document.getElementById('sdStatusBadge').textContent = '...';
+    document.getElementById('sdDateSub').textContent = '';
+    document.getElementById('sdHost').textContent = '-';
+    document.getElementById('sdTimeRange').textContent = '-';
+    document.getElementById('sdDuration').textContent = '-';
+    document.getElementById('sdCloseTime').textContent = '-';
+    document.getElementById('sdCloseDetail').textContent = '-';
+    document.getElementById('sdParticipants').innerHTML = '';
+    document.getElementById('sdTimeline').innerHTML = '<div class="empty-state" style="padding:14px;">기록을 불러오는 중...</div>';
+
+    try {
+      const res = await fetch('/api/calendar/session/' + encodeURIComponent(sessionId));
+      const d = await res.json();
+      if (!res.ok) {
+        document.getElementById('sdTitle').textContent = '기록 조회 실패';
+        document.getElementById('sdTimeline').innerHTML = `<div class="empty-state">${esc(d.error || '오류가 발생했습니다.')}</div>`;
+        return;
+      }
+
+      document.getElementById('sdTitle').textContent = d.title ? `🎮 ${d.title}` : `📅 ${d.session_date} 파티 기록`;
+      const badge = document.getElementById('sdStatusBadge');
+      badge.className = d.is_active ? 'badge badge-green' : 'badge badge-blue';
+      badge.textContent = d.is_active ? `LIVE 진행 중 (${d.duration_min}분)` : `종료 · ${d.duration_min}분`;
+      document.getElementById('sdDateSub').textContent = `${d.session_date}${d.category_name ? ' · ' + d.category_name : ''}`;
+
+      const hostEl = document.getElementById('sdHost');
+      const hostClick = d.creator_id ? `onclick="closeSessionModal(); openProfileModal('${esc(d.creator_id)}')" style="cursor:pointer;"` : '';
+      hostEl.innerHTML = `<img class="avatar-sm" src="${esc(d.creator_avatar)}" alt=""><span class="${d.creator_id ? 'clickable-user' : ''}" ${hostClick}>${esc(d.creator_nick)}</span>`;
+
+      document.getElementById('sdTimeRange').textContent = `${d.start_time || '-'} ~ ${d.end_time || '-'}`;
+      document.getElementById('sdDuration').textContent = `총 ${d.duration_min}분 진행`;
+      document.getElementById('sdCloseTime').textContent = d.is_active ? '진행 중 (LIVE)' : (d.close_time || d.end_time || '-');
+      document.getElementById('sdCloseDetail').textContent = d.close_detail || '-';
+
+      const parts = Array.isArray(d.participants) ? d.participants : [];
+      document.getElementById('sdPartCount').textContent = parts.length;
+      document.getElementById('sdParticipants').innerHTML = parts.length
+        ? parts.map(p => p.user_id
+            ? `<span class="badge clickable-user" style="cursor:pointer;" onclick="closeSessionModal(); openProfileModal('${esc(p.user_id)}')">${esc(p.name)}</span>`
+            : `<span class="badge">${esc(p.name)}</span>`
+          ).join('')
+        : '<span style="font-size:0.82rem; color:var(--text-sub);">참여자 정보 없음</span>';
+
+      const tlEl = document.getElementById('sdTimeline');
+      const tl = Array.isArray(d.timeline) ? d.timeline : [];
+      if (!tl.length) {
+        tlEl.innerHTML = `
+          <div class="timeline-list">
+            <div class="timeline-item">
+              <span class="timeline-dot ev-create"></span>
+              <span class="timeline-time">${esc(d.start_time || '-')}</span>
+              <div class="timeline-body">👑 <strong>${esc(d.creator_nick)}</strong>님이 방을 개설했습니다.</div>
+            </div>
+            ${!d.is_active ? `
+              <div class="timeline-item">
+                <span class="timeline-dot ev-close"></span>
+                <span class="timeline-time">${esc(d.end_time || '-')}</span>
+                <div class="timeline-body">🚪 방이 종료되었습니다. (${d.duration_min}분 진행)</div>
+              </div>
+            ` : ''}
+          </div>
+          <div style="font-size:0.76rem; color:var(--text-sub); margin-top:8px;">
+            ※ 상세 입·퇴장 타임라인은 이번 업데이트 이후 생성된 파티부터 기록됩니다.
+          </div>
+        `;
+      } else {
+        const iconMap = { CREATE: '👑', JOIN: '🟢', LEAVE: '🔴', TITLE: '🎮', CLOSE: '🚪' };
+        const clsMap = { CREATE: 'ev-create', JOIN: 'ev-join', LEAVE: 'ev-leave', TITLE: 'ev-title', CLOSE: 'ev-close' };
+        tlEl.innerHTML = `<div class="timeline-list">` + tl.map(ev => {
+          const ic = iconMap[ev.event_type] || '•';
+          const cls = clsMap[ev.event_type] || 'ev-title';
+          let body = '';
+          if (ev.event_type === 'JOIN') {
+            body = `${ic} <strong>${esc(ev.user_nick)}</strong>님이 입장했습니다.`;
+          } else if (ev.event_type === 'LEAVE') {
+            body = `${ic} <strong>${esc(ev.user_nick)}</strong>님이 퇴장했습니다. <span style="color:var(--text-sub); font-size:0.78rem;">${esc(ev.detail.replace('게임방 퇴장', '').trim())}</span>`;
+          } else if (ev.event_type === 'CREATE') {
+            body = `${ic} <strong>${esc(ev.user_nick)}</strong>님이 방을 열었습니다. <span class="badge badge-amber" style="font-size:0.7rem; padding:1px 6px;">방장</span>`;
+          } else if (ev.event_type === 'CLOSE') {
+            body = `${ic} <strong>방이 사라졌습니다</strong> <span style="color:var(--text-sub); font-size:0.8rem;">(${esc(ev.detail)})</span>`;
+          } else {
+            body = `${ic} ${esc(ev.detail)}`;
+          }
+          return `
+            <div class="timeline-item">
+              <span class="timeline-dot ${cls}"></span>
+              <span class="timeline-time">${esc(ev.time)}</span>
+              <div class="timeline-body">${body}</div>
+            </div>
+          `;
+        }).join('') + `</div>`;
+      }
+    } catch (err) {
+      document.getElementById('sdTitle').textContent = '오류 발생';
+      document.getElementById('sdTimeline').innerHTML = '<div class="empty-state">상세 기록을 불러오는 중 오류가 발생했습니다.</div>';
     }
   }
 
