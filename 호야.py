@@ -1301,6 +1301,26 @@ def pop_dormant_user_roles(user_id: int) -> list:
         print(f"❌ 휴면 백업 역할 조회 오류 ({user_id}): {e}")
     return saved
 
+def get_all_dormant_saved_roles_map() -> dict:
+    """DB에 백업된 모든 휴면 유저의 원래 역할 ID 목록을 반환합니다."""
+    saved_map = {}
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id, role_ids FROM dormant_saved_roles")
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
+        for uid, raw_json in rows:
+            if uid is not None and raw_json:
+                try:
+                    saved_map[int(uid)] = [int(rid) for rid in json.loads(raw_json)]
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"❌ 휴면 백업 역할 전체 조회 오류: {e}")
+    return saved_map
+
 async def restore_dormant_member_by_admin(member: discord.Member, admin_name: str = "관리자") -> tuple:
     """
     관리자 승인을 통해 휴면 유저를 일반 유저로 복구합니다.
@@ -1360,6 +1380,7 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
     """
     result = {
         "to_dormant": [],
+        "to_restore": [],
         "current_dormant": [],
         "errors": 0,
     }
@@ -1377,6 +1398,7 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
 
     recent_map = get_recent_voice_seconds_map(DORMANT_DAYS_THRESHOLD)
     grace_map = get_dormant_grace_map()
+    saved_roles_map = get_all_dormant_saved_roles_map()
     today_date = get_kst_now().date()
     kst_tz = datetime.timezone(datetime.timedelta(hours=9))
     bot_top_role = guild.me.top_role if guild.me else None
@@ -1389,6 +1411,21 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
         has_dormant_extra = dormant_extra_role in member.roles
 
         if has_dormant_extra:
+            # 이미 휴면 전환된 유저라도 제외 역할(1581669130329661561, 1348346244665446511)을
+            # 현재 보유 중이거나, 휴면 전 백업 역할에 포함되어 있으면 자동 원상복구
+            saved_rids = saved_roles_map.get(member.id, [])
+            is_exempt_now = any(r.id in DORMANT_EXEMPT_ROLE_IDS for r in member.roles)
+            was_exempt_before = any(rid in DORMANT_EXEMPT_ROLE_IDS for rid in saved_rids)
+            if is_exempt_now or was_exempt_before or member.guild_permissions.administrator:
+                result["to_restore"].append((member, recent_sec))
+                if not dry_run:
+                    ok, err_msg = await restore_dormant_member_by_admin(member, admin_name="제외역할 자동복구")
+                    if not ok:
+                        result["errors"] += 1
+                        print(f"❌ [제외역할 자동복구 실패] {member.display_name}: {err_msg}")
+                    await asyncio.sleep(0.5)
+                continue
+
             result["current_dormant"].append((member, recent_sec))
             continue
 
@@ -4857,8 +4894,8 @@ async def dormant_role_check_loop():
         for guild in bot.guilds:
             try:
                 res = await sync_dormant_roles_for_guild(guild, dry_run=False)
-                if res["to_dormant"]:
-                    print(f"💤 [휴면 자동 점검] {guild.name}: 휴면 전환 {len(res['to_dormant'])}명")
+                if res["to_dormant"] or res["to_restore"]:
+                    print(f"💤 [휴면 자동 점검] {guild.name}: 휴면 전환 {len(res['to_dormant'])}명, 제외역할 자동복구 {len(res['to_restore'])}명")
             except Exception as e:
                 print(f"❌ [휴면 자동 점검 오류] {guild.name}: {e}")
 
@@ -4892,6 +4929,13 @@ async def cmd_check_dormant(ctx):
     else:
         embed.add_field(name="⬇️ 휴면 전환 예정 (0명)", value="현재 새로 휴면 전환될 유저가 없습니다.", inline=False)
 
+    to_restore = res["to_restore"]
+    if to_restore:
+        lines = [f"• {m.display_name} (<@{m.id}>) — 제외역할 자동 원복 예정" for m, _ in to_restore[:15]]
+        if len(to_restore) > 15:
+            lines.append(f"... 외 {len(to_restore) - 15}명")
+        embed.add_field(name=f"⬆️ 제외역할 자동 복구 예정 ({len(to_restore)}명)", value="\n".join(lines), inline=False)
+
     cur_dormant = res["current_dormant"]
     embed.add_field(
         name=f"💤 현재 휴면 역할 보유 ({len(cur_dormant)}명)",
@@ -4919,6 +4963,7 @@ async def cmd_sync_dormant(ctx):
         color=discord.Color.green()
     )
     embed.add_field(name="💤 휴면 전환", value=f"**{len(res['to_dormant'])}명**", inline=True)
+    embed.add_field(name="🌟 제외역할 복구", value=f"**{len(res['to_restore'])}명**", inline=True)
     embed.add_field(name="📋 현재 총 휴면", value=f"**{len(res['current_dormant']) + len(res['to_dormant'])}명**", inline=True)
     if res["errors"] > 0:
         embed.add_field(name="⚠️ 실패(권한/서열)", value=f"**{res['errors']}건**", inline=True)
