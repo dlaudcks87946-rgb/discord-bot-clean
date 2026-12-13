@@ -142,6 +142,13 @@ def init_db():
     """)
 
     cursor.execute(f"""
+    CREATE TABLE IF NOT EXISTS dormant_saved_roles (
+        user_id {user_id_type} PRIMARY KEY,
+        role_ids TEXT
+    )
+    """)
+
+    cursor.execute(f"""
     CREATE TABLE IF NOT EXISTS users (
         user_id {user_id_type} PRIMARY KEY,
         xp INTEGER DEFAULT 0,
@@ -1131,19 +1138,6 @@ DORMANT_DAYS_THRESHOLD = 30                  # 기준 기간: 최근 30일 (복�
 DORMANT_MIN_SECONDS = 3600                   # 기준 시간: 누적 1시간(3600초) 초과 시 활동 인정 (이하면 휴면)
 dormant_sync_lock = asyncio.Lock()
 
-async def apply_dormant_nickname(member: discord.Member):
-    """유저 닉네임 앞에 [휴먼] 접두사를 붙입니다."""
-    try:
-        cur = (member.nick or member.name or "").strip()
-        cleaned = re.sub(r'^(?:\[(?:휴먼|관전|대기)\]\s*)+', '', cur).strip()
-        new_nick = f"{DORMANT_NICK_PREFIX} {cleaned}"[:32] if cleaned else DORMANT_NICK_PREFIX
-        if member.nick != new_nick:
-            await member.edit(nick=new_nick, reason="30일 미활동(음성 누적 1시간 이하) - [휴먼] 닉네임 적용")
-    except discord.Forbidden:
-        print(f"❌ [휴먼 닉네임 권한 부족] {member.name}의 닉네임을 변경할 수 없습니다.")
-    except Exception as e:
-        print(f"❌ [휴먼 닉네임 변경 오류] {member.name}: {e}")
-
 async def remove_dormant_nickname(member: discord.Member):
     """유저 닉네임에서 [휴먼] 접두사를 제거합니다."""
     try:
@@ -1255,12 +1249,52 @@ def get_user_recent_voice_seconds(user_id: int, days: int = DORMANT_DAYS_THRESHO
 
     return total_sec
 
+def save_dormant_user_roles(user_id: int, role_ids: list):
+    """휴면 전환 직전 유저가 보유하던 역할 ID 목록을 DB에 백업합니다."""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        p = "%s" if DATABASE_URL else "?"
+        query = f"""
+        INSERT INTO dormant_saved_roles (user_id, role_ids)
+        VALUES ({p}, {p})
+        ON CONFLICT (user_id)
+        DO UPDATE SET role_ids = EXCLUDED.role_ids
+        """
+        cursor.execute(query, (user_id, json.dumps(role_ids)))
+        conn.commit()
+        cursor.close()
+        conn.close()
+    except Exception as e:
+        print(f"❌ 휴면 역할 백업 오류 ({user_id}): {e}")
+
+def pop_dormant_user_roles(user_id: int) -> list:
+    """백업된 역할 ID 목록을 조회하고 DB에서 삭제합니다."""
+    saved = []
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        p = "%s" if DATABASE_URL else "?"
+        cursor.execute(f"SELECT role_ids FROM dormant_saved_roles WHERE user_id = {p}", (user_id,))
+        row = cursor.fetchone()
+        if row and row[0]:
+            try:
+                saved = [int(rid) for rid in json.loads(row[0])]
+            except Exception:
+                saved = []
+        cursor.execute(f"DELETE FROM dormant_saved_roles WHERE user_id = {p}", (user_id,))
+        conn.commit()
+        cursor.close()
+        conn.close()
+    except Exception as e:
+        print(f"❌ 휴면 백업 역할 조회 오류 ({user_id}): {e}")
+    return saved
+
 async def restore_dormant_member_by_admin(member: discord.Member, admin_name: str = "관리자") -> tuple:
     """
     관리자 승인을 통해 휴면 유저를 일반 유저로 복구합니다.
     - 역할 1369712767631626313, 1581294009626660946 제거
-    - 일반 멤버 역할 1566108369499062503 부여
-    - 닉네임 앞 [휴먼] 제거
+    - 휴면 전환 전 백업해둔 원래 역할들을 그대로 복원 (백업이 없으면 일반 멤버 역할 1566108369499062503 부여)
     - 승인일로부터 30일 유예 기간 부여 (즉시 재휴면 방지)
     """
     if not isinstance(member, discord.Member) or not member.guild:
@@ -1270,9 +1304,7 @@ async def restore_dormant_member_by_admin(member: discord.Member, admin_name: st
     member_role = guild.get_role(MEMBER_ROLE_ID)
     dormant_base_role = guild.get_role(DORMANT_BASE_ROLE_ID)
     dormant_extra_role = guild.get_role(DORMANT_EXTRA_ROLE_ID)
-
-    if not member_role:
-        return False, f"일반 멤버 역할({MEMBER_ROLE_ID})을 찾을 수 없습니다."
+    bot_top_role = guild.me.top_role if guild.me else None
 
     try:
         roles_to_remove = []
@@ -1283,12 +1315,25 @@ async def restore_dormant_member_by_admin(member: discord.Member, admin_name: st
         if roles_to_remove:
             await member.remove_roles(*roles_to_remove, reason=f"관리자({admin_name}) 휴면 해제 승인")
 
-        if member_role not in member.roles:
-            await member.add_roles(member_role, reason=f"관리자({admin_name}) 휴면 해제 승인 - 일반 멤버 복구")
+        saved_role_ids = pop_dormant_user_roles(member.id)
+        roles_to_add = []
+        for rid in saved_role_ids:
+            if rid in (DORMANT_BASE_ROLE_ID, DORMANT_EXTRA_ROLE_ID):
+                continue
+            r = guild.get_role(rid)
+            if r and not r.managed and r != guild.default_role and r not in member.roles:
+                if bot_top_role is None or r < bot_top_role:
+                    roles_to_add.append(r)
+
+        if not roles_to_add and member_role and member_role not in member.roles:
+            roles_to_add.append(member_role)
+
+        if roles_to_add:
+            await member.add_roles(*roles_to_add, reason=f"관리자({admin_name}) 휴면 해제 승인 - 기존 역할 복구")
 
         await remove_dormant_nickname(member)
         set_dormant_grace_date(member.id)
-        print(f"🌟 [관리자 휴면 해제 완료] {guild.name} / {member.display_name} (승인자: {admin_name})")
+        print(f"🌟 [관리자 휴면 해제 완료] {guild.name} / {member.display_name} (승인자: {admin_name}, 복원 역할 {len(roles_to_add)}개)")
         return True, None
     except discord.Forbidden:
         return False, "봇의 권한 부족 또는 역할 서열 문제로 역할을 변경할 수 없습니다."
@@ -1297,9 +1342,9 @@ async def restore_dormant_member_by_admin(member: discord.Member, admin_name: st
 
 async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = False) -> dict:
     """
-    서버 전체 멤버를 점검하여:
-    - 가입 30일 이상 + 관리자 제외 + 승인 유예 30일 경과 + 멤버 역할(1566108369499062503) 보유 + 최근 30일 음성 누적 1시간 이하
-      -> 멤버 역할 제거, 역할(1369712767631626313) & 추가 역할(1581294009626660946) 부여, 닉네임 앞 [휴먼] 적용
+    서버 전체 유저를 점검하여:
+    - 가입 30일 이상 + 관리자 제외 + 승인 유예 30일 경과 + 최근 30일 음성 누적 1시간 이하
+      -> 기존 일반 역할 백업 후 제거, 역할(1369712767631626313) & 추가 역할(1581294009626660946) 부여
     ※ 휴면 해제는 자동이 아닌 관리자 승인 신청으로만 진행됩니다.
     """
     result = {
@@ -1310,13 +1355,12 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
     if not guild:
         return result
 
-    member_role = guild.get_role(MEMBER_ROLE_ID)
     dormant_base_role = guild.get_role(DORMANT_BASE_ROLE_ID)
     dormant_extra_role = guild.get_role(DORMANT_EXTRA_ROLE_ID)
-    if not member_role or not dormant_base_role or not dormant_extra_role:
+    if not dormant_base_role or not dormant_extra_role:
         print(
             f"⚠️ [휴면 점검 스킵] {guild.name}: "
-            f"역할 확인 필요 (멤버:{MEMBER_ROLE_ID}, 휴면기본:{DORMANT_BASE_ROLE_ID}, 휴면추가:{DORMANT_EXTRA_ROLE_ID})"
+            f"역할 확인 필요 (휴면기본:{DORMANT_BASE_ROLE_ID}, 휴면추가:{DORMANT_EXTRA_ROLE_ID})"
         )
         return result
 
@@ -1324,13 +1368,13 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
     grace_map = get_dormant_grace_map()
     today_date = get_kst_now().date()
     kst_tz = datetime.timezone(datetime.timedelta(hours=9))
+    bot_top_role = guild.me.top_role if guild.me else None
 
     for member in guild.members:
         if member.bot:
             continue
 
         recent_sec = recent_map.get(member.id, 0)
-        has_member_role = member_role in member.roles
         has_dormant_extra = dormant_extra_role in member.roles
 
         if has_dormant_extra:
@@ -1339,10 +1383,6 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
 
         # 관리자 권한 보유자는 휴면 전환에서 제외
         if member.guild_permissions.administrator:
-            continue
-
-        # 일반 멤버 역할을 가진 유저만 휴면 전환 대상 (자기소개 미완료 신규 유저 제외)
-        if not has_member_role:
             continue
 
         # 서버 가입 후 30일 이상 경과한 유저만 휴면 전환 대상
@@ -1368,7 +1408,18 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
             result["to_dormant"].append((member, recent_sec))
             if not dry_run:
                 try:
-                    await member.remove_roles(member_role, reason=f"최근 {DORMANT_DAYS_THRESHOLD}일 음성 누적 1시간 이하 - 휴면 전환")
+                    # 봇이 관리 가능한 기존 일반 역할들을 DB에 백업 후 제거
+                    removable_roles = [
+                        r for r in member.roles
+                        if r != guild.default_role
+                        and not r.managed
+                        and r.id not in (DORMANT_BASE_ROLE_ID, DORMANT_EXTRA_ROLE_ID)
+                        and (bot_top_role is None or r < bot_top_role)
+                    ]
+                    if removable_roles:
+                        save_dormant_user_roles(member.id, [r.id for r in removable_roles])
+                        await member.remove_roles(*removable_roles, reason=f"최근 {DORMANT_DAYS_THRESHOLD}일 음성 누적 1시간 이하 - 휴면 전환")
+
                     roles_to_add = []
                     if dormant_base_role not in member.roles:
                         roles_to_add.append(dormant_base_role)
@@ -1376,8 +1427,7 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
                         roles_to_add.append(dormant_extra_role)
                     if roles_to_add:
                         await member.add_roles(*roles_to_add, reason=f"최근 {DORMANT_DAYS_THRESHOLD}일 음성 누적 1시간 이하 - 휴면 역할 부여")
-                    await apply_dormant_nickname(member)
-                    print(f"💤 [휴면 전환 완료] {guild.name} / {member.display_name} (최근 30일 누적: {recent_sec // 60}분)")
+                    print(f"💤 [휴면 전환 완료] {guild.name} / {member.display_name} (최근 30일 누적: {recent_sec // 60}분, 백업 역할 {len(removable_roles)}개)")
                     await asyncio.sleep(0.5)
                 except discord.Forbidden:
                     result["errors"] += 1
@@ -1537,7 +1587,7 @@ class DormantRestoreModal(discord.ui.Modal, title="휴면 해제 신청"):
 
             await interaction.followup.send(
                 "✅ **휴면 해제 신청이 정상적으로 접수되었습니다!**\n"
-                "관리자가 확인 후 승인하면 일반 유저 역할로 복구되고 `[휴먼]` 닉네임이 해제됩니다.",
+                "관리자가 확인 후 승인하면 일반 유저 역할로 복구됩니다.",
                 ephemeral=True
             )
         except Exception as e:
@@ -1710,7 +1760,7 @@ class DormantReviewView(discord.ui.View):
             embed.color = discord.Color.green()
             embed.add_field(
                 name="🛡️ 처리 결과",
-                value=f"승인 완료 (처리자: {interaction.user.mention})\n일반 멤버 복구 · `[휴먼]` 제거 · 30일 유예 적용",
+                value=f"승인 완료 (처리자: {interaction.user.mention})\n일반 멤버 역할 복구 · 30일 유예 적용",
                 inline=False
             )
             await interaction.message.edit(embed=embed, view=DormantReviewView(disabled=True))
@@ -1721,7 +1771,7 @@ class DormantReviewView(discord.ui.View):
         try:
             await target_member.send(
                 f"🎉 **{guild.name}** 서버의 휴면 해제 신청이 승인되었습니다!\n"
-                f"일반 유저 역할로 복구되었으며 `[휴먼]` 닉네임이 해제되었습니다. 다시 반갑습니다!"
+                f"일반 유저 역할로 복구되었습니다. 다시 반갑습니다!"
             )
         except Exception:
             pass
@@ -1760,7 +1810,7 @@ async def ensure_dormant_apply_panel(channel: discord.TextChannel, force_recreat
             "최근 30일간 음성 채널 누적 활동 시간이 1시간 이하로 확인되어 **휴면 상태**로 전환되었습니다.\n\n"
             "다시 서버에서 활동하시려면 아래 **[🔓 휴면 해제 신청하기]** 버튼을 눌러\n"
             "관리자에게 복귀 신청을 제출해 주세요!\n\n"
-            "• 관리자가 승인하면 일반 유저 역할로 복구되며 닉네임 앞 `[휴먼]`이 해제됩니다."
+            "• 관리자가 승인하면 일반 유저 역할로 복구됩니다."
         ),
         color=discord.Color.blurple()
     )
@@ -3777,14 +3827,11 @@ def format_clean_nickname(current_nick: str, target_status: str = "auto") -> str
         return current_nick
 
     # 1. 상태 판별 (auto인 경우 기존 상태 유지)
-    has_dormant = "[휴먼]" in current_nick
     has_spectate = "[관전]" in current_nick
     has_wait = "[대기]" in current_nick
 
     if target_status == "auto":
-        if has_dormant:
-            status_prefix = "[휴먼]"
-        elif has_spectate:
+        if has_spectate:
             status_prefix = "[관전]"
         elif has_wait:
             status_prefix = "[대기]"
@@ -5036,6 +5083,19 @@ async def on_ready():
 #         lotto_check_loop.start()
 #         print("⏰ 주간 로또 당첨 결과 자동 정산 루프 시작 완료")
 # 
+    # 4-1-2. 기존에 닉네임 앞에 [휴먼]이 붙어있던 유저들의 접두사 일괄 제거
+    dormant_nick_cleaned = 0
+    for guild in bot.guilds:
+        for member in guild.members:
+            if member.bot:
+                continue
+            if member.nick and DORMANT_NICK_PREFIX in member.nick:
+                await remove_dormant_nickname(member)
+                dormant_nick_cleaned += 1
+                await asyncio.sleep(0.3)
+    if dormant_nick_cleaned > 0:
+        print(f"🧹 기존 [휴먼] 닉네임 접두사 {dormant_nick_cleaned}명 정리 완료")
+
     # 4-2. 이미 [관전]이 닉네임 앞에 붙어있는 멤버들에게 관전 역할 일괄 부여
     spectate_synced = 0
     for guild in bot.guilds:
