@@ -849,6 +849,14 @@ def get_kst_now():
 
 # Active voice sessions tracking (user_id -> join_timestamp)
 active_sessions = {}
+EXCLUDED_VOICE_CHANNEL_KEYWORDS = ("각할모",)
+
+def is_excluded_voice_channel(channel) -> bool:
+    """음성 채널 이름에 제외 키워드('각할모')가 포함되어 있으면 음성 활동 집계에서 제외합니다."""
+    if not channel:
+        return False
+    ch_name = "".join((getattr(channel, "name", "") or "").split())
+    return any(kw in ch_name for kw in EXCLUDED_VOICE_CHANNEL_KEYWORDS)
 
 def get_current_date():
     # 현재 시간에서 6시간을 빼서 오전 6시를 하루의 시작 기준으로 설정
@@ -1082,8 +1090,10 @@ def get_inactive_members(guild: discord.Guild, days_threshold: int = 14):
                 continue
             seen_user_ids.add(member.id)
             
-            # 현재 음성 채널에 접속 중이면 미접속 0일
-            if member.id in active_sessions or (member.voice and member.voice.channel):
+            # 현재 활동 인정 음성 채널('각할모' 제외)에 접속 중이면 미접속 0일
+            if member.id in active_sessions or (
+                member.voice and member.voice.channel and not is_excluded_voice_channel(member.voice.channel)
+            ):
                 continue
             
             last_use_str = last_seen_map.get(member.id)
@@ -1136,6 +1146,7 @@ DORMANT_REVIEW_CHANNEL_ID = 1518304536136253674  # 2번 채널: 관리자 승인
 DORMANT_NICK_PREFIX = "[휴먼]"                # 휴면 시 닉네임 앞 접두사
 DORMANT_DAYS_THRESHOLD = 30                  # 기준 기간: 최근 30일 (복구 승인 후 유예 기간도 30일)
 DORMANT_MIN_SECONDS = 3600                   # 기준 시간: 누적 1시간(3600초) 초과 시 활동 인정 (이하면 휴면)
+DORMANT_EXEMPT_ROLE_IDS = {1581669130329661561, 1348346244665446511}  # 휴면 전환 제외 역할 목록
 dormant_sync_lock = asyncio.Lock()
 
 async def remove_dormant_nickname(member: discord.Member):
@@ -1383,6 +1394,10 @@ async def sync_dormant_roles_for_guild(guild: discord.Guild, dry_run: bool = Fal
 
         # 관리자 권한 보유자는 휴면 전환에서 제외
         if member.guild_permissions.administrator:
+            continue
+
+        # 휴면 제외 역할 보유자는 휴면 전환에서 제외
+        if any(r.id in DORMANT_EXEMPT_ROLE_IDS for r in member.roles):
             continue
 
         # 서버 가입 후 30일 이상 경과한 유저만 휴면 전환 대상
@@ -5045,6 +5060,8 @@ async def on_ready():
     voice_user_count = 0
     for guild in bot.guilds:
         for voice_channel in guild.voice_channels:
+            if is_excluded_voice_channel(voice_channel):
+                continue
             for member in voice_channel.members:
                 if not member.bot:
                     active_sessions[member.id] = now
@@ -7530,32 +7547,34 @@ async def cmd_voice_calendar(ctx):
 # 음성 채널 이벤트
 @bot.event
 async def on_voice_state_update(member, before, after):
-    # 0. 음성 채널 이용 시간 기록
-    if before.channel != after.channel:
-        # 음성 채널에 새로 입장한 경우
-        if before.channel is None and after.channel is not None:
-            if not member.bot:
-                active_sessions[member.id] = time.time()
-                print(f"🎙️ 음성 채널 입장 감지: {member.name} ({member.id})")
-        # 음성 채널에서 완전히 퇴장한 경우
-        elif before.channel is not None and after.channel is None:
-            if not member.bot:
-                join_time = active_sessions.pop(member.id, None)
-                if join_time:
-                    duration = int(time.time() - join_time)
-                    if duration > 0:
-                        add_voice_time(member.id, get_current_date(), duration)
-                        print(f"🎙️ 음성 채널 퇴장 감지: {member.name} ({member.id}) - 이용 시간: {duration}초 추가")
+    # 0. 음성 채널 이용 시간 기록 ('각할모' 채널은 활동 인정 제외)
+    if before.channel != after.channel and not member.bot:
+        was_counted = before.channel is not None and not is_excluded_voice_channel(before.channel)
+        is_counted = after.channel is not None and not is_excluded_voice_channel(after.channel)
 
-    # 1. 음성 채널 입장 / 이동 시 게임 파티 세션 처리 (일반 음성 채널 지원)
+        if not was_counted and is_counted:
+            # 활동 인정 음성 채널로 새로 입장 (또는 각할모 방 -> 일반 방 이동)
+            active_sessions[member.id] = time.time()
+            print(f"🎙️ 음성 채널 활동 시작: {member.name} ({member.id}) [{after.channel.name}]")
+        elif was_counted and not is_counted:
+            # 음성 채널 퇴장 (또는 일반 방 -> 각할모 방 이동 시 이전 일반 방 시간까지만 저장)
+            join_time = active_sessions.pop(member.id, None)
+            if join_time:
+                duration = int(time.time() - join_time)
+                if duration > 0:
+                    add_voice_time(member.id, get_current_date(), duration)
+                    print(f"🎙️ 음성 채널 활동 종료: {member.name} ({member.id}) - 이용 시간: {duration}초 추가")
+
+    # 1. 음성 채널 입장 / 이동 시 게임 파티 세션 처리 ('각할모' 채널은 파티 기록 제외)
     if before.channel != after.channel and after.channel is not None:
         if not member.bot:
-            # 채널에 활성 게임 세션이 없으면 새로 시작 (방장으로 등록)
-            if after.channel.id not in active_game_sessions:
-                start_game_session(after.channel, member, after.channel.category)
-            else:
-                # 이미 진행 중인 방이면 참가자로 추가
-                add_session_participant(after.channel.id, member)
+            if not is_excluded_voice_channel(after.channel):
+                # 채널에 활성 게임 세션이 없으면 새로 시작 (방장으로 등록)
+                if after.channel.id not in active_game_sessions:
+                    start_game_session(after.channel, member, after.channel.category)
+                else:
+                    # 이미 진행 중인 방이면 참가자로 추가
+                    add_session_participant(after.channel.id, member)
 
             await log_voice_channel_join(member, after.channel, before.channel)
 
@@ -7576,6 +7595,40 @@ async def on_voice_state_update(member, before, after):
                     print("❌ 권한 부족: 팀 임시 채널을 삭제할 수 없습니다.")
                 except Exception as del_err:
                     print(f"❌ 팀 임시 채널 삭제 오류: {del_err}")
+
+
+@bot.event
+async def on_guild_channel_update(before, after):
+    """음성 채널 이름이 '각할모'로 변경되거나 해제될 때 활동 시간 집계를 실시간 전환합니다."""
+    if not isinstance(after, discord.VoiceChannel):
+        return
+    if before.name == after.name:
+        return
+
+    was_excluded = is_excluded_voice_channel(before)
+    is_excluded = is_excluded_voice_channel(after)
+    if was_excluded == is_excluded:
+        return
+
+    now_ts = time.time()
+    if not was_excluded and is_excluded:
+        # 일반 방 -> '각할모' 방으로 이름 변경: 현재 접속자들의 이전 시간까지만 정산하고 집계 중단
+        for member in after.members:
+            if member.bot:
+                continue
+            join_time = active_sessions.pop(member.id, None)
+            if join_time:
+                duration = int(now_ts - join_time)
+                if duration > 0:
+                    add_voice_time(member.id, get_current_date(), duration)
+        end_game_session(after.id)
+        print(f"🔇 [활동 제외 채널 전환] #{after.name} ({after.id}) - 활동 집계 중단")
+    elif was_excluded and not is_excluded:
+        # '각할모' 방 -> 일반 방으로 이름 변경: 지금부터 활동 집계 시작
+        for member in after.members:
+            if not member.bot:
+                active_sessions[member.id] = now_ts
+        print(f"🎙️ [활동 인정 채널 전환] #{after.name} ({after.id}) - 활동 집계 시작")
 
 
 @bot.event
