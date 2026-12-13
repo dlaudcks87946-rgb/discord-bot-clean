@@ -2803,13 +2803,16 @@ async def ensure_dormant_apply_panel(channel: discord.TextChannel, force_recreat
 app = Flask('')
 WEB_ROSTER_CACHE = {}  # thread_id -> {"records": list, "updated_at": float}
 
-def run():
-    port = int(os.getenv("PORT", 3000))
-    app.run(host='0.0.0.0', port=port, use_reloader=False)
+def run(port=3000):
+    print(f"🌐 웹 대시보드 서버 시작 (port={port})")
+    app.run(host='0.0.0.0', port=port, use_reloader=False, threaded=True)
 
 def keep_alive():
-    t = Thread(target=run, daemon=True)
-    t.start()
+    # 기존 Railway 도메인 타겟 포트(3000) 및 PORT 환경변수 모두 응답하도록 바인딩
+    Thread(target=run, args=(3000,), daemon=True).start()
+    env_port = os.getenv("PORT")
+    if env_port and env_port.isdigit() and int(env_port) != 3000:
+        Thread(target=run, args=(int(env_port),), daemon=True).start()
 
 # Intents configuration
 intents = discord.Intents.default()
