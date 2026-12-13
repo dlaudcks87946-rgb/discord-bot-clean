@@ -6709,6 +6709,8 @@ def is_placeholder_party_title(text: str) -> bool:
         return True
     if '어떤게임하시나요' in norm or '파티하자' in norm or '게임하자' in norm:
         return True
+    if norm.endswith('님의파티') or norm.endswith('의파티'):
+        return True
     if norm in ('상태메시지없음', '설정된상태메시지없음'):
         return True
     return False

@@ -694,6 +694,8 @@ def register_dashboard_routes(app, ctx: dict):
                     return True
                 if "어떤게임하시나요" in norm or "파티하자" in norm or "게임하자" in norm:
                     return True
+                if norm.endswith("님의파티") or norm.endswith("의파티"):
+                    return True
                 if norm in ("상태메시지없음", "설정된상태메시지없음"):
                     return True
                 return False
@@ -702,21 +704,30 @@ def register_dashboard_routes(app, ctx: dict):
             if _is_placeholder_title(clean_status):
                 clean_status = ""
 
-            display_title = ch_name
-            display_status = clean_status
-            if _is_placeholder_title(ch_name):
-                suffix = re.sub(r'^.*?(?:어떤\s*게임\s*하시나요|파티\s*하자|게임\s*하자)\??[\s\|·・:\-/]*', '', ch_name).strip()
-                if clean_status:
-                    display_title = clean_status
-                    display_status = ""
-                elif suffix and not _is_placeholder_title(suffix):
-                    display_title = suffix
-                elif cat_name and not _is_placeholder_title(cat_name):
-                    display_title = cat_name
-                elif creator_nick:
-                    display_title = f"{creator_nick}님의 파티"
-            elif clean_status and clean_status == ch_name.strip():
+            clean_ch = ch_name.strip()
+            if _is_placeholder_title(clean_ch):
+                suffix = re.sub(r'^.*?(?:어떤\s*게임\s*하시나요|파티\s*하자|게임\s*하자)\??[\s\|·・:\-/]*', '', clean_ch).strip()
+                clean_ch = suffix if (suffix and not _is_placeholder_title(suffix)) else ""
+
+            clean_cat = cat_name.strip()
+            if _is_placeholder_title(clean_cat):
+                clean_cat = ""
+
+            # 게임 이름만 깔끔하게 메인 제목으로 표시 (상태메시지 > 채널명 > 카테고리명 순, 없으면 빈 값)
+            if clean_status:
+                display_title = clean_status
                 display_status = ""
+            elif clean_ch:
+                display_title = clean_ch
+                display_status = ""
+            elif clean_cat:
+                display_title = clean_cat
+                display_status = ""
+            else:
+                display_title = ""
+                display_status = ""
+
+            display_cat = clean_cat if (clean_cat and clean_cat != display_title) else ""
 
             if is_act and dur_min == 0 and start_t:
                 try:
@@ -730,7 +741,7 @@ def register_dashboard_routes(app, ctx: dict):
                 "session_id": s_id,
                 "channel_name": display_title,
                 "raw_channel_name": ch_name,
-                "category_name": cat_name,
+                "category_name": display_cat,
                 "creator_nick": creator_nick,
                 "status_message": display_status,
                 "start_time": str(start_t)[:5],
@@ -2648,14 +2659,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             const plist = Array.isArray(s.participants)
               ? s.participants
               : (s.participants && typeof s.participants === 'object' ? Object.values(s.participants) : []);
+            const gameTitle = (s.channel_name || '').trim();
+            const metaParts = [];
+            if (s.category_name) metaParts.push(esc(s.category_name));
+            metaParts.push(`방장: <strong>${esc(s.creator_nick)}</strong>`);
+            if (gameTitle) metaParts.push(`${esc(s.start_time)} ~ ${esc(s.end_time)}`);
             return `
               <div class="session-card">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
-                  <strong>🔊 ${esc(s.channel_name)}</strong>
+                  ${gameTitle ? `<strong>🎮 ${esc(gameTitle)}</strong>` : `<span style="font-size:0.85rem; color:var(--text-sub);">🕒 ${esc(s.start_time)} ~ ${esc(s.end_time)}</span>`}
                   ${s.is_active ? `<span class="badge badge-green">LIVE 진행 중 (${s.duration_min}분)</span>` : `<span class="badge badge-blue">${s.duration_min}분</span>`}
                 </div>
                 <div style="font-size:0.82rem; color:var(--text-sub); margin-bottom:8px;">
-                  ${esc(s.category_name)} · 방장: <strong>${esc(s.creator_nick)}</strong> · ${esc(s.start_time)} ~ ${esc(s.end_time)}
+                  ${metaParts.join(' · ')}
                   ${s.status_message && s.status_message !== '설정된 상태메시지 없음' ? `<br>💬 ${esc(s.status_message)}` : ''}
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:6px;">${plist.map(p => `<span class="badge">${esc(p)}</span>`).join('')}</div>
