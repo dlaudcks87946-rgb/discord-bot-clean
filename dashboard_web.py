@@ -688,21 +688,35 @@ def register_dashboard_routes(app, ctx: dict):
 
             participants = [item["name"] for item in _parse_session_participants(p_raw, guild)]
 
+            def _is_placeholder_title(txt: str) -> bool:
+                norm = re.sub(r'[\s\?？!！·・|:\-/]+', '', (txt or '').strip())
+                if not norm:
+                    return True
+                if "어떤게임하시나요" in norm or "파티하자" in norm:
+                    return True
+                if norm in ("상태메시지없음", "설정된상태메시지없음"):
+                    return True
+                return False
+
             clean_status = status_msg.strip()
-            if clean_status in ("상태메시지 없음", "설정된 상태메시지 없음"):
+            if _is_placeholder_title(clean_status):
                 clean_status = ""
 
             display_title = ch_name
             display_status = clean_status
-            if "어떤 게임 하시나요" in ch_name:
-                suffix = re.sub(r'^.*?어떤\s*게임\s*하시나요\??[\s\|·・:\-/]*', '', ch_name).strip()
+            if _is_placeholder_title(ch_name):
+                suffix = re.sub(r'^.*?(?:어떤\s*게임\s*하시나요|파티\s*하자)\??[\s\|·・:\-/]*', '', ch_name).strip()
                 if clean_status:
                     display_title = clean_status
                     display_status = ""
-                elif suffix:
+                elif suffix and not _is_placeholder_title(suffix):
                     display_title = suffix
-                elif cat_name and "어떤 게임 하시나요" not in cat_name:
+                elif cat_name and not _is_placeholder_title(cat_name):
                     display_title = cat_name
+                elif creator_nick:
+                    display_title = f"{creator_nick}님의 파티"
+            elif clean_status and clean_status == ch_name.strip():
+                display_status = ""
 
             if is_act and dur_min == 0 and start_t:
                 try:

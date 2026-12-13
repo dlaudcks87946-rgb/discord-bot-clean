@@ -6700,6 +6700,18 @@ async def on_member_update(before: discord.Member, after: discord.Member):
 LOG_VOICE_STATUS_CHANNEL_ID = 1518304536136253674
 recently_created_hub_channels = set()
 active_game_sessions = {}  # channel_id -> session info
+latest_voice_channel_status = {}  # channel_id -> 최근 유효 상태메시지 캐시
+
+def is_placeholder_party_title(text: str) -> bool:
+    """기본 안내 문구('어떤 게임 하시나요?', '파티 하자' 등)인지 판별합니다."""
+    norm = re.sub(r'[\s\?？!！·・|:\-/]+', '', (text or '').strip())
+    if not norm:
+        return True
+    if '어떤게임하시나요' in norm or '파티하자' in norm:
+        return True
+    if norm in ('상태메시지없음', '설정된상태메시지없음'):
+        return True
+    return False
 
 def start_game_session(channel: discord.VoiceChannel, creator: discord.Member = None, category: discord.CategoryChannel = None):
     """새로운 음성 채널이 생성될 때 게임 파티(세션)를 시작합니다."""
@@ -6715,7 +6727,8 @@ def start_game_session(channel: discord.VoiceChannel, creator: discord.Member = 
         creator_id = creator.id if creator else 0
         creator_nick = creator.display_name if creator else "알수없음"
         category_name = category.name if category else ""
-        status_message = "설정된 상태메시지 없음"
+        cached_st = latest_voice_channel_status.get(channel.id, "")
+        status_message = cached_st if (cached_st and not is_placeholder_party_title(cached_st)) else "설정된 상태메시지 없음"
         
         participants = {str(creator_id): creator_nick} if creator else {}
         participants_json = json.dumps(participants, ensure_ascii=False)
@@ -6807,41 +6820,40 @@ def add_session_participant(channel_id: int, member: discord.Member):
         print(f"❌ [게임 세션 참여자 추가 오류] {e}")
 
 def update_session_status(channel_id: int, new_status: str):
-    """음성 채널의 상태메시지(게임명/내용)를 세션에 업데이트합니다."""
+    """음성 채널의 상태메시지(게임명/내용)를 세션에 업데이트합니다. 빈 값/기본 안내문구로는 기존 제목을 덮어쓰지 않습니다."""
     try:
-        status_text = new_status if (new_status and new_status.strip()) else "상태메시지 없음"
+        clean_new = (new_status or "").strip()
+        if not clean_new or is_placeholder_party_title(clean_new):
+            # 방이 비워질 때 상태메시지가 자동 초기화되거나 기본 문구('파티 하자' 등)로 바뀌어도 이전 실제 제목을 보존
+            return
+        latest_voice_channel_status[channel_id] = clean_new
         sess = active_game_sessions.get(channel_id)
+        conn = get_db_connection()
+        cursor = conn.cursor()
         if sess:
-            sess["status_message"] = status_text
+            sess["status_message"] = clean_new
             session_id = sess["session_id"]
-            conn = get_db_connection()
-            cursor = conn.cursor()
             if DATABASE_URL:
-                cursor.execute("UPDATE voice_game_sessions SET status_message = %s WHERE session_id = %s", (status_text, session_id))
+                cursor.execute("UPDATE voice_game_sessions SET status_message = %s WHERE session_id = %s", (clean_new, session_id))
             else:
-                cursor.execute("UPDATE voice_game_sessions SET status_message = ? WHERE session_id = ?", (status_text, session_id))
-            conn.commit()
-            cursor.close()
-            conn.close()
+                cursor.execute("UPDATE voice_game_sessions SET status_message = ? WHERE session_id = ?", (clean_new, session_id))
         else:
-            conn = get_db_connection()
-            cursor = conn.cursor()
             if DATABASE_URL:
-                cursor.execute("UPDATE voice_game_sessions SET status_message = %s WHERE channel_id = %s AND is_active = 1", (status_text, channel_id))
+                cursor.execute("UPDATE voice_game_sessions SET status_message = %s WHERE channel_id = %s AND is_active = 1", (clean_new, channel_id))
             else:
-                cursor.execute("UPDATE voice_game_sessions SET status_message = ? WHERE channel_id = ? AND is_active = 1", (status_text, channel_id))
-            conn.commit()
-            cursor.close()
-            conn.close()
-        print(f"🏷️ [게임 세션 상태메시지 갱신] 채널 {channel_id}: '{status_text}'")
+                cursor.execute("UPDATE voice_game_sessions SET status_message = ? WHERE channel_id = ? AND is_active = 1", (clean_new, channel_id))
+        conn.commit()
+        cursor.close()
+        conn.close()
+        print(f"🏷️ [게임 세션 상태메시지 갱신] 채널 {channel_id}: '{clean_new}'")
     except Exception as e:
         print(f"❌ [게임 세션 상태 업데이트 오류] {e}")
 
 def update_session_channel_name(channel_id: int, new_name: str):
-    """음성 채널 이름이 변경될 때 진행 중인 게임 세션의 채널명을 실시간 갱신합니다."""
+    """음성 채널 이름이 변경될 때 진행 중인 게임 세션의 채널명을 실시간 갱신합니다. 기본 안내문구로는 덮어쓰지 않습니다."""
     try:
         clean_name = (new_name or "").strip()
-        if not clean_name:
+        if not clean_name or is_placeholder_party_title(clean_name):
             return
         sess = active_game_sessions.get(channel_id)
         conn = get_db_connection()
@@ -6870,6 +6882,7 @@ def end_game_session(channel_id: int):
     try:
         now_kst = get_kst_now()
         end_time = now_kst.strftime("%H:%M:%S")
+        latest_voice_channel_status.pop(channel_id, None)
         sess = active_game_sessions.pop(channel_id, None)
         
         conn = get_db_connection()
@@ -6888,10 +6901,15 @@ def end_game_session(channel_id: int):
                     cursor.execute("DELETE FROM voice_game_sessions WHERE session_id = ?", (session_id,))
                 print(f"🗑️ [게임 세션 기록 제외] #{sess['channel_name']} (플레이 시간: {duration_sec}초 / 5분 이하로 삭제)")
             else:
+                live_ch = bot.get_channel(channel_id)
+                final_ch_name = sess.get("channel_name", "")
+                if live_ch and not is_placeholder_party_title(live_ch.name) and is_placeholder_party_title(final_ch_name):
+                    final_ch_name = live_ch.name
+                    sess["channel_name"] = final_ch_name
                 if DATABASE_URL:
-                    cursor.execute("UPDATE voice_game_sessions SET end_time = %s, duration_min = %s, is_active = 0 WHERE session_id = %s", (end_time, duration_min, session_id))
+                    cursor.execute("UPDATE voice_game_sessions SET channel_name = %s, end_time = %s, duration_min = %s, is_active = 0 WHERE session_id = %s", (final_ch_name, end_time, duration_min, session_id))
                 else:
-                    cursor.execute("UPDATE voice_game_sessions SET end_time = ?, duration_min = ?, is_active = 0 WHERE session_id = ?", (end_time, duration_min, session_id))
+                    cursor.execute("UPDATE voice_game_sessions SET channel_name = ?, end_time = ?, duration_min = ?, is_active = 0 WHERE session_id = ?", (final_ch_name, end_time, duration_min, session_id))
                 print(f"🏁 [게임 세션 종료] #{sess['channel_name']} (플레이 시간: {duration_min}분)")
         else:
             if DATABASE_URL:
