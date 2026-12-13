@@ -6837,6 +6837,34 @@ def update_session_status(channel_id: int, new_status: str):
     except Exception as e:
         print(f"❌ [게임 세션 상태 업데이트 오류] {e}")
 
+def update_session_channel_name(channel_id: int, new_name: str):
+    """음성 채널 이름이 변경될 때 진행 중인 게임 세션의 채널명을 실시간 갱신합니다."""
+    try:
+        clean_name = (new_name or "").strip()
+        if not clean_name:
+            return
+        sess = active_game_sessions.get(channel_id)
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        if sess:
+            sess["channel_name"] = clean_name
+            session_id = sess["session_id"]
+            if DATABASE_URL:
+                cursor.execute("UPDATE voice_game_sessions SET channel_name = %s WHERE session_id = %s", (clean_name, session_id))
+            else:
+                cursor.execute("UPDATE voice_game_sessions SET channel_name = ? WHERE session_id = ?", (clean_name, session_id))
+        else:
+            if DATABASE_URL:
+                cursor.execute("UPDATE voice_game_sessions SET channel_name = %s WHERE channel_id = %s AND is_active = 1", (clean_name, channel_id))
+            else:
+                cursor.execute("UPDATE voice_game_sessions SET channel_name = ? WHERE channel_id = ? AND is_active = 1", (clean_name, channel_id))
+        conn.commit()
+        cursor.close()
+        conn.close()
+        print(f"✏️ [게임 세션 방 제목 갱신] 채널 {channel_id}: '{clean_name}'")
+    except Exception as e:
+        print(f"❌ [게임 세션 방 제목 업데이트 오류] {e}")
+
 def end_game_session(channel_id: int):
     """음성 채널이 비어 삭제될 때 세션을 종료하고 총 플레이 시간을 계산합니다. 5분 이하는 기록하지 않고 삭제합니다."""
     try:
@@ -7668,7 +7696,9 @@ async def on_voice_state_update(member, before, after):
                 if after.channel.id not in active_game_sessions:
                     start_game_session(after.channel, member, after.channel.category)
                 else:
-                    # 이미 진행 중인 방이면 참가자로 추가
+                    # 이미 진행 중인 방이면 참가자로 추가 (방 제목이 바뀌어 있으면 함께 동기화)
+                    if active_game_sessions[after.channel.id].get("channel_name") != after.channel.name:
+                        update_session_channel_name(after.channel.id, after.channel.name)
                     add_session_participant(after.channel.id, member)
 
             await log_voice_channel_join(member, after.channel, before.channel)
@@ -7702,6 +7732,8 @@ async def on_guild_channel_update(before, after):
 
     was_excluded = is_excluded_voice_channel(before)
     is_excluded = is_excluded_voice_channel(after)
+    if not is_excluded:
+        update_session_channel_name(after.id, after.name)
     if was_excluded == is_excluded:
         return
 
